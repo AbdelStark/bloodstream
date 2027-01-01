@@ -47,6 +47,8 @@ priv struct ServerInfo {
     sync: str
     published: u64
     delivered: u64
+    /// Streams that are out of service because their files are damaged.
+    damaged: Vec<str>
     streams: Vec<StreamInfo>
 }
 
@@ -77,6 +79,6 @@ priv fn info(e: Engine, name: str, grant: Option<u64>, mono: u64) -> str fails {
     let sync = match e.sync { .Always => "always", .Interval => "interval", .Never => "never" }
     std.json.encode(ServerInfo {
         version: VERSION, role: if e.source is .Some(_) { "follower" } else { "primary" }, lineage: e.lineage.id.clone(),
-        replicas: e.replicas, sync, published: e.stats.published, delivered: e.stats.delivered, streams,
+        replicas: e.replicas, sync, published: e.stats.published, delivered: e.stats.delivered, damaged: e.damaged.clone(), streams,
     })
 }

@@ -252,7 +252,7 @@ priv fn reload(mut l: Loop, mut e: Engine, o: Options) needs { std.sys.Fs, std.s
 }
 
 /// Disconnects clients that never said who they are, and a primary that fell silent.
-priv fn lose_patience(mut l: Loop, e: Engine, now: Now) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn lose_patience(mut l: Loop, e: Engine, now: Now) needs { std.sys.Net, std.sys.Poll } {
     for i in 0..l.conns.len() {
         if l.conns[i].fd < 0 { continue }
         if l.conns[i].upstream {

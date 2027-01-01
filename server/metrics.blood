@@ -41,6 +41,7 @@ priv fn page(status: str, body: str) -> str {
 
 /// Why the server should not get traffic, or "".
 pub fn Engine.trouble(e: Engine, connected: bool, now: Now) -> str {
+    if !e.damaged.is_empty() { return "the files of stream ${e.damaged[0]} are damaged" }
     for t in e.topics {
         if t.stream.failed { return "stream ${t.stream.name} is closed after a disk error" }
         if e.replicas > 0 {
@@ -78,6 +79,7 @@ priv fn metrics(l: Loop, e: Engine, now: Now) -> str {
     family(mut out, "info", "gauge", "Version and role.")
     let role = if e.source is .Some(_) { "follower" } else { "primary" }
     out.push("bloodstream_info{version=\"$VERSION\",role=\"$role\"} 1\n")
+    single(mut out, "streams_damaged", "gauge", "Streams that are out of service because their files are damaged.", e.damaged.len())
     single(mut out, "connections", "gauge", "Open connections.", l.open)
     single(mut out, "connections_rejected_total", "counter", "Connections above the limit.", l.rejected)
     single(mut out, "requests_total", "counter", "Requests.", e.stats.requests)

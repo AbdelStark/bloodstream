@@ -120,6 +120,8 @@ pub struct Engine {
     priv sync: Sync
     priv grants: Vec<Grant>
     priv topics: Vec<Topic>
+    /// Streams whose files are damaged. They are left alone, and their names stay taken.
+    priv damaged: Vec<str>
     priv next_id: u64
     /// Requests that waited on a stream that was deleted.
     priv orphans: Vec<Waiter>
@@ -180,13 +182,21 @@ pub fn open_engine(move o: Setup, now: u64) -> Engine
     let lineage = open_lineage(dir, o.follow)?
     let node = lineage.node.clone()
     let e = Engine {
-        dir: dir.clone(), sync, grants: o.grants, topics: [], next_id: 1, orphans: [], watchers: [], version: now,
+        dir: dir.clone(), sync, grants: o.grants, topics: [], damaged: [], next_id: 1, orphans: [], watchers: [], version: now,
         replicas: o.replicas, limits: o.limits, lineage,
         source: if o.follow { .Some(new_source(node)) } else { .None }, stats: Stats {},
     }
     for d in std.sys.Fs.list("$dir/streams")? {
         if !bloodstream.is_name(d.name) || !std.sys.Fs.exists("$dir/streams/${d.name}/stream.json")? { continue }
-        let s = open_stream("$dir/streams/${d.name}", d.name, sync, now)?
+        let s = open_stream("$dir/streams/${d.name}", d.name, sync, now) catch {
+            Damaged { what } => {
+                // The other streams are fine. A follower copies this one again.
+                log(.Error, "stream ${d.name} is out of service: $what")
+                if !o.follow { e.damaged.push(d.name.clone()) }
+                continue
+            },
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        }
         if s.torn > 0 { log(.Warn, "stream ${d.name}: dropped ${s.torn} bytes after the last whole commit and kept them in a .torn file") }
         if s.uid.is_empty() {
             s.uid = new_uid()?
@@ -218,12 +228,13 @@ pub fn Engine.close(move e: Engine) -> bool needs { std.sys.Fs } {
 
 priv fn find_topic(e: Engine, name: [u8]) -> u64 fails { Refused } {
     for i in 0..e.topics.len() { if std.bytes.eq(e.topics[i].stream.name, name) { return i } }
+    for d in e.damaged { if std.bytes.eq(d, name) { fail refuse(.Storage, "the files of the stream are damaged") } }
     fail refuse(.NotFound, "stream")
 }
 
 priv fn has_topic(e: Engine, name: str) -> bool {
     for t in e.topics { if t.stream.name == name { return true } }
-    false
+    e.damaged.contains(name)
 }
 
 priv fn bad() -> Refused { refuse(.BadRequest, "malformed request") }
