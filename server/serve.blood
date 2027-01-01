@@ -1,0 +1,252 @@
+/// The loop: one thread, one readiness queue.
+///
+/// Each round reads what has arrived on every socket, lets the engine work through it, commits all
+/// of it at once and only then sends the answers. The busier the server, the more publishers share
+/// one flush, without a timer that makes a lone publisher wait.
+namespace bloodstream.server
+
+/// How to run a server.
+pub struct Options {
+    /// Where the data lives. One server at a time can use it.
+    pub dir: str
+    pub address: std.sys.SocketAddr
+    pub sync: Sync
+    /// What clients must say first; empty for no check.
+    pub token: str
+}
+
+/// Why the server could not start, or stopped.
+pub struct Stopped { pub why: str }
+
+/// Time between two flushes under `Sync.Interval`, in milliseconds.
+pub const SYNC_EVERY_MS: u64 = 100
+
+priv const LISTENER: u64 = std.u64.MAX
+priv const SIGNALS: u64 = std.u64.MAX - 1
+/// Most bytes read from one socket in one round.
+priv const READ_MOST: u64 = 2_097_152
+priv const READ_STEP: u64 = 262_144
+/// Unsent bytes above which a client's requests are left alone.
+priv const OUT_MOST: u64 = 16_777_216
+
+priv struct Loop {
+    poll: std.sys.Poller
+    conns: Vec<Conn>
+    free: Vec<u64>
+    next_gen: u64
+}
+
+/// Runs a server until it gets `SIGINT` or `SIGTERM`. Everything that was answered is on the disk
+/// when this returns.
+pub fn serve(o: Options)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { Stopped }
+{
+    std.sys.Fs.make_dir_all(o.dir) catch { e => fail stopped(e) }
+    let held: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path("${o.dir}/lock") catch { e => fail stopped(e) }
+    match move held {
+        .None => fail Stopped { why: "${o.dir} is in use by another server" },
+        .Some(lock) => {
+            let end = try serve_locked(o)
+            lock.release()
+            end?
+        },
+    }
+}
+
+priv fn stopped(e: std.sys.IoError) -> Stopped { Stopped { why: "${e.path}: ${e.kind.message()}" } }
+
+priv fn clock() -> Now needs { std.sys.Clock } {
+    Now { wall: (std.sys.Clock.wall().ns / 1000).to_u64(), mono: std.sys.Clock.now() / 1_000_000 }
+}
+
+priv fn serve_locked(o: Options)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { Stopped }
+{
+    let e = open_engine(o.dir, o.sync, o.token, clock().wall) catch {
+        Damaged { what } => fail Stopped { why: what },
+        std.sys.IoError { path, kind } => fail stopped(std.sys.IoError { path, kind }),
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { err => fail stopped(err) }
+    defer std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} }
+    let listener = listen(o.address) catch { err => fail stopped(err) }
+    defer close_socket(listener)
+    let l = Loop { poll: std.sys.Poll.open() catch { err => fail stopped(err) }, conns: [], free: [], next_gen: 1 }
+    let ended = try {
+        std.sys.Poll.register(mut l.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+            std.sys.Poll.register(mut l.poll, fd.raw_fd(), std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
+        }
+        std.sys.Stdio.eprintln("bloodstream $VERSION on ${listening_on(o.address, listener)}, data in ${o.dir}, ${e.topics.len()} streams")
+        run(mut l, mut e, listener, signals)?
+    }
+    for c in l.conns { if c.fd >= 0 { close_socket(c.fd) } }
+    std.sys.Poll.close(mut l.poll) catch { std.sys.IoError { .. } => {} }
+    let clean = e.close()
+    if ended is .Err(err) { fail stopped(err) }
+    if !clean { fail Stopped { why: "${o.dir}: the last flush failed" } }
+    std.sys.Stdio.eprintln("bloodstream stopped")
+}
+
+priv fn listen(a: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 1024 })?
+    let ready = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    if ready is .Err(e) {
+        close_socket(raw)
+        fail e
+    }
+    raw
+}
+
+/// The address with the port that the system picked, for port 0.
+priv fn listening_on(a: std.sys.SocketAddr, listener: i32) -> str needs { std.sys.Net } {
+    let fd = std.os.from_raw(listener)
+    let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => a.port() }
+    let _ = std.os.into_raw(move fd)
+    a.with_port(port).text()
+}
+
+priv fn close_socket(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn run(mut l: Loop, mut e: Engine, listener: i32, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let now = clock()
+    let wake = now.mono
+    let tidy_at = now.mono
+    let flush_at = now.mono
+    loop {
+        let until = std.num.min(wake, tidy_at)
+        let wait = until.saturating_sub(now.mono) * 1_000_000
+        events.clear()
+        let _ = std.sys.Poll.wait(mut l.poll, mut events, .Some(wait))?
+        now = clock()
+        e.set_time(now)
+        for ev in events {
+            if ev.token.raw == LISTENER { accept(mut l, listener) }
+            else if ev.token.raw == SIGNALS {
+                if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+            } else {
+                let i = ev.token.raw
+                if i >= l.conns.len() || l.conns[i].fd < 0 { continue }
+                if ev.writable { l.conns[i].blocked = false }
+                if ev.readable || ev.hangup || ev.error { receive(mut l, i) }
+                work(mut l.conns[i], i, mut e, now)
+            }
+        }
+        for i in 0..l.conns.len() { if l.conns[i].held { work(mut l.conns[i], i, mut e, now) } }
+        // Nothing is sent before this point: an answer must not overtake the commit it speaks of.
+        wake = e.settle_round(mut l.conns, now)
+        for i in 0..l.conns.len() {
+            if l.conns[i].fd < 0 { continue }
+            // Before sending: after a failed commit, `out` holds answers that are not true.
+            if !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].out.len() > 0 { send(mut l, i) }
+            if l.conns[i].broken { hang_up(mut l, i) }
+            else if (l.conns[i].held && l.conns[i].out.len() < OUT_MOST) || (l.conns[i].choked && l.conns[i].out.len() == 0) { wake = now.mono }
+        }
+        now = clock()
+        if now.mono >= tidy_at {
+            let flush_due = now.mono >= flush_at
+            e.tidy(now, flush_due)
+            tidy_at = now.mono + if e.sync == .Interval { SYNC_EVERY_MS } else { 1000 }
+            if flush_due { flush_at = now.mono + SYNC_EVERY_MS }
+        }
+    }
+}
+
+priv fn accept(mut l: Loop, listener: i32) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let fd = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(fd)
+        let _ = std.os.into_raw(move fd)
+        let .Some(client) = move next else { return }
+        let raw = std.os.into_raw(move client)
+        let i = l.free.try_pop() ?? l.conns.len()
+        let c = Conn.new(raw, l.next_gen)
+        l.next_gen += 1
+        if i == l.conns.len() { l.conns.push(move c) } else { l.conns[i] = c }
+        let watched = try std.sys.Poll.register(mut l.poll, raw, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))
+        if watched is .Err(_) { hang_up(mut l, i) }
+    }
+}
+
+priv fn hang_up(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = l.conns[i].fd
+    std.sys.Poll.deregister(mut l.poll, fd) catch { std.sys.IoError { .. } => {} }
+    close_socket(fd)
+    l.conns[i] = Conn.new(-1, 0)
+    l.free.push(i)
+}
+
+/// Reads what the socket has, up to the limit for a round.
+priv fn receive(mut l: Loop, i: u64) needs { std.sys.Net } {
+    if l.conns[i].held && l.conns[i].inbox.len() > READ_MOST { return }
+    let fd = std.os.from_raw(l.conns[i].fd)
+    let total: u64 = 0
+    while total < READ_MOST {
+        match try std.sys.Net.recv_upto(fd, mut l.conns[i].inbox, READ_STEP) {
+            .Ok(0) => { l.conns[i].broken = true; break },
+            .Ok(n) => {
+                total += n
+                // A short read has emptied the socket. Asking again would only say so.
+                if n < READ_STEP / 4 { break }
+            },
+            .Err(err) => {
+                let wait = err.kind is .WouldBlock
+                if !wait { l.conns[i].broken = true }
+                break
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Passes the whole requests in the inbox of `c` to the engine, unless `c` does not read its answers.
+priv fn work(mut c: Conn, slot: u64, mut e: Engine, now: Now) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let inbox = std.mem.take(mut c.inbox)
+    let at: u64 = 0
+    while c.out.len() < OUT_MOST {
+        match bloodstream.frame_len(inbox, at, bloodstream.MAX_FRAME) {
+            .Some(0) => break,
+            .Some(n) => {
+                e.handle(mut c, slot, inbox.view_of()[at..at + n], now)
+                at += n
+            },
+            .None => { c.broken = true; break },
+        }
+    }
+    c.held = at < inbox.len() && c.out.len() >= OUT_MOST
+    inbox.consume(at)
+    c.inbox = inbox
+}
+
+/// Sends what the socket takes, and waits for room if something is left.
+priv fn send(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(l.conns[i].fd)
+    let full = false
+    while l.conns[i].sent < l.conns[i].out.len() {
+        match try std.sys.Net.send_from(fd, l.conns[i].out, l.conns[i].sent) {
+            .Ok(n) => l.conns[i].sent += n,
+            .Err(err) => {
+                if err.kind is .WouldBlock { full = true } else { l.conns[i].broken = true }
+                break
+            },
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    l.conns[i].blocked = full
+    if !full {
+        l.conns[i].out.clear()
+        l.conns[i].sent = 0
+    }
+    if full != l.conns[i].draining {
+        l.conns[i].draining = full
+        let interest = if full { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let changed = try std.sys.Poll.modify(mut l.poll, raw, std.sys.Token { raw: i }, interest)
+        if changed is .Err(_) { l.conns[i].broken = true }
+    }
+}

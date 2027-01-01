@@ -1,0 +1,273 @@
+namespace bloodstream.cli
+
+/// Why a command ended early.
+pub struct Problem { pub text: str }
+
+priv fn problem(text: str) -> Problem { Problem { text: text.clone() } }
+
+/// Runs `bloodstream`. Exits with 0, with 1 if the command failed, or with 2 if it was called wrongly.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let c = cli.parse<Command>(std.os.args()) catch {
+            u => {
+                if u.code == 0 { let _ = print(u.message); return 0 }
+                std.sys.Stdio.eprintln(u.message)
+                return 2
+            }
+        }
+        try { dispatch(move c)?; 0 } catch {
+            Problem { text } => { std.sys.Stdio.eprintln("bloodstream: $text"); 1 }
+            f => { std.sys.Stdio.eprintln("bloodstream: ${f.text()}"); 1 }
+        }
+    }
+}
+
+priv fn dispatch(move command: Command)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env }
+    fails { Problem, bloodstream.client.Failure }
+{
+    match move command {
+        .Serve(a) => run_server(a)?,
+        .Create(a) => {
+            let c = dial(a.remote)?
+            c.create_stream(a.stream, bloodstream.StreamConfig {
+                retain_bytes: a.retain_bytes, retain_ms: a.retain_ms, segment_bytes: a.segment_bytes, dedupe_ms: a.dedupe_ms,
+            })?
+        },
+        .Delete(a) => {
+            if !a.yes { fail problem("this deletes all messages of ${a.stream}; say --yes to go on") }
+            { let c = dial(a.remote)?; c.delete_stream(a.stream)? }
+        },
+        .Info(a) => { let c = dial(a.remote)?; let _ = print("${c.info(a.stream ?? "")?}\n") },
+        .Pub(a) => publish(a)?,
+        .Sub(a) => subscribe(a)?,
+        .History(a) => history(a)?,
+        .Fork(a) => {
+            let c = dial(a.remote)?
+            let at = c.fork(a.stream, a.from, a.to, a.at)?
+            let _ = print("{\"at\":$at}\n")
+        },
+        .Consumer(a) => {
+            let start = start_of(a.from)?
+            {
+            let c = dial(a.remote)?
+                if a.delete { c.delete_consumer(a.stream, a.name)? }
+                else {
+                    c.create_consumer(a.stream, a.name, filter: a.filter, lease_ms: a.lease_ms, max_deliver: a.max_deliver,
+                        max_inflight: a.max_inflight, start: start)?
+                }
+            }
+        },
+        .Pull(a) => {
+            let c = dial(a.remote)?
+            let w = c.pull(a.stream, a.consumer, max: a.count, wait_ms: a.wait_ms)?
+            for i in 0..w.messages.len() {
+                let _ = print("${line(w.messages, i, w.lease, w.attempts[i].to_u64())}\n")
+            }
+        },
+        .Settle(a) => settle(a)?,
+        .Bench(a) => bench(a)?,
+    }
+}
+
+priv fn run_server(a: Serve)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env }
+    fails { Problem }
+{
+    let sync: bloodstream.server.Sync = match a.sync {
+        "always" => .Always, "interval" => .Interval, "never" => .Never,
+        _ => fail problem("--sync is always, interval or never"),
+    }
+    bloodstream.server.serve(bloodstream.server.Options {
+        dir: a.dir.clone(), address: address_of(a.listen)?, sync, token: token_of(a.token),
+    }) catch {
+        bloodstream.server.Stopped { why } => fail Problem { text: why },
+        Problem { text } => fail Problem { text },
+    }
+}
+
+priv fn address_of(s: str) -> std.sys.SocketAddr fails { Problem } {
+    std.sys.SocketAddr.parse(s) ?? fail problem("$s is not an address like 127.0.0.1:7433")
+}
+
+priv fn token_of(given: str) -> str needs { std.sys.Env } {
+    if given.is_empty() { std.sys.Env.var("BLOODSTREAM_TOKEN") ?? "" } else { given.clone() }
+}
+
+priv fn dial(r: Remote) -> bloodstream.client.Client needs { std.sys.Net, std.sys.Env } fails { Problem, bloodstream.client.Failure } {
+    bloodstream.client.connect(address_of(r.server)?, token_of(r.token))?
+}
+
+/// Writes to standard output. Answers whether anybody still reads it.
+priv fn print(s: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(s).view_of()) catch { std.sys.IoError { .. } => false }
+}
+
+/// One message as JSON.
+@derive(std.Json)
+pub struct Line {
+    pub seq: u64
+    /// Microseconds since 1970.
+    pub time: u64
+    pub subject: str
+    @std.Json(omit_empty: true)
+    pub id: str
+    @std.Json(omit_empty: true)
+    pub lease: Option<str>
+    @std.Json(omit_empty: true)
+    pub attempt: Option<u64>
+    /// The payload if it is text, and `base64` if it is not.
+    @std.Json(omit_empty: true)
+    pub data: Option<str>
+    @std.Json(omit_empty: true)
+    pub base64: Option<str>
+}
+
+/// Message `i` of `m` as JSON.
+pub fn line(m: bloodstream.client.Messages, i: u64, lease: u64 = 0, attempt: u64 = 0) -> str {
+    std.json.encode(to_line(m, i, lease, attempt))
+}
+
+priv fn to_line(m: bloodstream.client.Messages, i: u64, lease: u64, attempt: u64) -> Line {
+    let r = m.record(i)
+    let data: Option<str> = try std.bytes.to_str(m.payload(i))
+    Line {
+        seq: r.seq, time: r.time, subject: std.bytes.to_str(m.subject(i)) ?? "", id: std.bytes.to_str(m.id(i)) ?? "",
+        lease: if lease == 0 { .None } else { .Some("${r.seq}:$lease") },
+        attempt: if attempt == 0 { .None } else { .Some(attempt) },
+        base64: if data is .None { .Some(std.enc.base64_str(m.payload(i), .Standard)) } else { .None },
+        data,
+    }
+}
+
+priv fn start_of(s: str) -> bloodstream.client.Start fails { Problem } {
+    if s == "new" { return .New }
+    .At(s.parse_u64() ?? fail problem("--from is a sequence number or new"))
+}
+
+/// Reads `SEQ:LEASE`.
+priv fn lease_of(s: str) -> bloodstream.client.Lease fails { Problem } {
+    let parts = s.split(":")
+    if parts.len() != 2 { fail problem("$s is not SEQ:LEASE") }
+    bloodstream.client.Lease {
+        seq: parts[0].parse_u64() ?? fail problem("$s is not SEQ:LEASE"),
+        lease: parts[1].parse_u64() ?? fail problem("$s is not SEQ:LEASE"),
+    }
+}
+
+priv fn leases_of(list: Vec<str>) -> Vec<bloodstream.client.Lease> fails { Problem } {
+    let out: Vec<bloodstream.client.Lease> = []
+    for s in list { out.push(lease_of(s)?) }
+    out
+}
+
+/// Reads from standard input. Answers false at its end.
+priv fn read_more(mut into: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let n = std.sys.Stdio.read_in(mut into) catch { std.sys.IoError { .. } => 0 }
+    n > 0
+}
+
+/// Messages in one request of `pub --lines`.
+priv const LINES_AT_ONCE: u64 = 1000
+
+priv fn publish(a: Pub) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+    let terms = bloodstream.client.Terms { expect_subject: a.expect, consumer: a.consumer.clone(), leases: leases_of(a.done)? }
+    if a.consumer.is_empty() != a.done.is_empty() { fail problem("--consumer and --done go together") }
+    if a.lines && (a.payload is .Some(_) || a.expect is .Some(_) || !a.id.is_empty() || !a.done.is_empty()) {
+        fail problem("--lines goes with a stream and a subject only")
+    }
+    let input = std.bytes.Bytes.new()
+    if a.payload is .Some(p) { input.push_str(p) }
+    let c = dial(a.remote)?
+    {
+        if !a.lines {
+            if a.payload is .None { while read_more(mut input) {} }
+            let d = bloodstream.client.Draft { subject: a.subject.clone(), id: a.id.clone(), payload: input.view_of().to_vec() }
+            let r = c.publish(a.stream, [d], terms)?
+            let _ = print("{\"seq\":${if r.repeated > 0 { r.seqs[0] } else { r.last }},\"repeated\":${r.repeated > 0}}\n")
+        } else {
+            let total: u64 = 0
+            let last: u64 = 0
+            let ended = false
+            while !ended {
+                ended = !read_more(mut input)
+                let drafts: Vec<bloodstream.client.Draft> = []
+                let at: u64 = 0
+                loop {
+                    let rest = input.view_of()[at..input.len()]
+                    let end = std.bytes.find_byte_opt(rest, 10u8)
+                    let n = end ?? rest.len()
+                    if end is .None && (!ended || n == 0) { break }
+                    drafts.push(bloodstream.client.Draft { subject: a.subject.clone(), payload: rest[0..n].to_vec() })
+                    at += std.num.min(n + 1, rest.len())
+                    if drafts.len() == LINES_AT_ONCE { last = c.publish(a.stream, drafts)?.last; total += drafts.len(); drafts.clear() }
+                }
+                if drafts.len() > 0 { last = c.publish(a.stream, drafts)?.last; total += drafts.len() }
+                input.consume(at)
+            }
+            let _ = print("{\"messages\":$total,\"last\":$last}\n")
+        }
+    }
+}
+
+priv fn subscribe(a: Sub) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+    let start = start_of(a.from)?
+    {
+            let c = dial(a.remote)?
+        let printed: u64 = 0
+        loop {
+            let f = c.fetch(a.stream, start, filter: a.filter.clone(), wait_ms: if a.follow { 30_000 } else { 0 })?
+            let text = ""
+            for i in 0..f.messages.len() {
+                if a.count > 0 && printed == a.count { break }
+                text.push(line(f.messages, i))
+                text.push("\n")
+                printed += 1
+            }
+            if !print(text) || (a.count > 0 && printed == a.count) || (!a.follow && f.next > f.last) { break }
+            start = .At(f.next)
+        }
+    }
+}
+
+priv fn history(a: HistoryArgs) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+    {
+            let c = dial(a.remote)?
+        let pages: Vec<bloodstream.client.Messages> = []
+        let left = if a.count == 0 { std.u64.MAX } else { a.count }
+        let before: u64 = 0
+        loop {
+            let h = c.history(a.stream, a.subject, limit: left, before: before)?
+            left -= h.messages.len()
+            before = h.before
+            pages.push(h.messages)
+            if before == 0 || left == 0 { break }
+        }
+        let p = pages.len()
+        while p > 0 {
+            p -= 1
+            let text = ""
+            for i in 0..pages[p].len() { text.push(line(pages[p], i)); text.push("\n") }
+            if !print(text) { break }
+        }
+    }
+}
+
+priv fn settle(a: SettleArgs) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+    let verb: bloodstream.client.Verb = match a.verb {
+        "done" => .Done, "retry" => .Retry(a.ms), "extend" => .Extend(a.ms),
+        _ => fail problem("say done, retry or extend"),
+    }
+    let leases = leases_of(a.lease)?
+    let lost = false
+    {
+            let c = dial(a.remote)?
+        let got = c.settle(a.stream, a.consumer, verb, leases)?
+        for i in 0..got.len() {
+            let word = match got[i] { .Held => "ok", .Lost => "lost", .Gone => "gone" }
+            if got[i] == .Lost { lost = true }
+            let _ = print("{\"lease\":\"${a.lease[i]}\",\"result\":\"$word\"}\n")
+        }
+    }
+    if lost { fail problem("another worker holds the message by now") }
+}

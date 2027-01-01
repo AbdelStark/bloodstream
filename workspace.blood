@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "server"]
+    members: ["core", "server", "client", "cli"]
     toolchain: "0.0.27"
 }

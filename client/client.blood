@@ -1,0 +1,514 @@
+/// A blocking client: one connection, one thread.
+///
+/// Every method sends a request and waits for its answer. Publishers that want more throughput
+/// send several requests first: `Client.send_publish` as often as they like, then
+/// `Client.published` once for each.
+namespace bloodstream.client
+
+/// A connection to a server.
+pub struct Client {
+    priv fd: i32
+    priv out: std.bytes.Bytes
+    priv inbox: std.bytes.Bytes
+    priv corr: u32
+    /// Publish requests that were sent and not yet answered, oldest first.
+    priv sent: std.VecDeque<u32>
+    /// Answers that arrived while another one was awaited.
+    priv early: Vec<Answer>
+}
+
+/// An answer without its frame.
+priv struct Answer { corr: u32, op: u8, body: std.bytes.Bytes }
+
+/// Why a request failed.
+pub enum Failure {
+    /// The server said no, and nothing changed.
+    Refused { code: bloodstream.Code, detail: str }
+    /// The connection broke. Whether the last request took effect is unknown: send it again with
+    /// the same message ids.
+    Lost { why: str }
+    /// The server sent something that is not an answer, or a record whose checksum is wrong.
+    Garbled { what: str }
+}
+
+/// A line for people.
+pub fn Failure.text(f: Failure) -> str {
+    match f {
+        .Refused { code, detail } => if detail.is_empty() { code.name().clone() } else { "${code.name()}: $detail" },
+        .Lost { why } => "connection lost: $why",
+        .Garbled { what } => "bad answer from the server: $what",
+    }
+}
+
+/// One message to publish.
+pub struct Draft {
+    pub subject: str
+    /// Publishing the same id again within the stream's window has no effect. Empty for no check.
+    pub id: str = ""
+    pub payload: Vec<u8> = []
+}
+
+/// A message that a worker holds for a while.
+@derive(Copy)
+pub struct Lease { pub seq: u64, pub lease: u64 }
+
+/// What a batch is published with.
+pub struct Terms {
+    /// The last sequence number that the stream must have.
+    pub expect_stream: Option<u64> = .None
+    /// The same for the subject of the first message; 0 if the subject must be new.
+    pub expect_subject: Option<u64> = .None
+    /// Consumer whose `leases` are done once this batch is in the log, and only then.
+    pub consumer: str = ""
+    pub leases: Vec<Lease> = []
+}
+
+/// Where a batch ended up.
+pub struct Receipt {
+    /// The first and last sequence numbers that were given out; 0 if every message was a repeat.
+    pub first: u64
+    pub last: u64
+    /// Messages whose id was known already.
+    pub repeated: u64
+    /// The sequence number of each message, filled in only if some were repeats.
+    pub seqs: Vec<u64>
+}
+
+/// Messages from the server, in the order of the log.
+pub struct Messages {
+    priv bytes: std.bytes.Bytes
+    priv records: Vec<bloodstream.Record>
+}
+
+/// Where a reader begins.
+@derive(Copy)
+pub enum Start {
+    /// At this sequence number.
+    At(u64)
+    /// At the first message that is not older than this many microseconds since 1970.
+    Time(u64)
+    /// After the newest message.
+    New
+}
+
+/// How to read: about `max_bytes` of messages that match `filter`, waiting up to `wait_ms` for the first.
+pub struct Reading {
+    pub filter: str = ">"
+    pub max_bytes: u64 = 1_048_576
+    pub wait_ms: u64 = 0
+}
+
+/// Which page of a history to read. `before` comes from the page after it.
+@derive(Copy)
+pub struct Paging {
+    pub limit: u64 = 100
+    pub before: u64 = 0
+    pub max_bytes: u64 = 1_048_576
+}
+
+/// How a work queue hands out the messages that match `filter`.
+pub struct Queue {
+    pub filter: str = ">"
+    /// Time that a worker has for a message before another one gets it.
+    pub lease_ms: u64 = 30_000
+    /// Attempts before the message goes to the dead letters; 0 for no limit.
+    pub max_deliver: u64 = 0
+    /// Most messages that are out at the same time.
+    pub max_inflight: u64 = 1024
+    pub start: Start = .At(1)
+}
+
+/// How to take work: up to `max` messages, waiting up to `wait_ms` for the first.
+@derive(Copy)
+pub struct Pulling {
+    pub max: u64 = 1
+    pub wait_ms: u64 = 0
+    pub max_bytes: u64 = 1_048_576
+}
+
+/// What `Client.fetch` read.
+pub struct Fetched {
+    pub messages: Messages
+    /// Where to go on.
+    pub next: u64
+    /// The newest and the oldest sequence number in the stream.
+    pub last: u64
+    pub first: u64
+}
+
+/// A page of the history of one subject.
+pub struct History {
+    pub messages: Messages
+    /// For the page before this one; 0 at the beginning.
+    pub before: u64
+    /// Older messages existed and were dropped by the limits of the stream.
+    pub truncated: bool
+}
+
+/// Work for this client.
+pub struct Work {
+    pub messages: Messages
+    /// Proves that the work is ours. All messages of one pull share it.
+    pub lease: u64
+    /// When the lease ends, in milliseconds since 1970 on the clock of the server.
+    pub deadline_ms: u64
+    /// How often each message was handed out, this time included.
+    pub attempts: Vec<u32>
+}
+
+/// What to do with leases.
+@derive(Copy)
+pub enum Verb {
+    /// The work is done.
+    Done
+    /// Hand the work out again after this many milliseconds.
+    Retry(u64)
+    /// Keep the lease for this many milliseconds from now.
+    Extend(u64)
+}
+
+/// What became of one lease.
+@derive(Copy, Eq)
+pub enum Verdict {
+    /// It was ours, and the request took effect.
+    Held
+    /// Another worker has the message by now.
+    Lost
+    /// The message is not outstanding: it is done already, or it was dropped.
+    Gone
+}
+
+/// How many messages.
+pub fn Messages.len(m: Messages) -> u64 { m.records.len() }
+/// Sequence number, time and the rest of the header of message `i`.
+pub fn Messages.record(m: Messages, i: u64) -> bloodstream.Record { m.records[i] }
+/// The subject of message `i`.
+pub fn Messages.subject(m: Messages, i: u64) -> [u8] from { m } { m.records[i].subject(m.bytes) }
+/// The id of message `i`, empty if it has none.
+pub fn Messages.id(m: Messages, i: u64) -> [u8] from { m } { m.records[i].id(m.bytes) }
+/// The payload of message `i`.
+pub fn Messages.payload(m: Messages, i: u64) -> [u8] from { m } { m.records[i].payload(m.bytes) }
+
+/// Connects and says hello.
+pub fn connect(address: std.sys.SocketAddr, token: str) -> Client needs { std.sys.Net } fails { Failure } {
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch {
+        e => fail Failure.Lost { why: "${address.text()}: ${e.kind.message()}" }
+    }
+    let c = Client {
+        fd: std.os.into_raw(move fd), out: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), corr: 0,
+        sent: std.VecDeque.new(), early: [],
+    }
+    let greeting = try {
+        let at = c.begin(bloodstream.OP_HELLO)
+        c.out.push_u16_le(bloodstream.PROTOCOL_VERSION)
+        c.short(token)?
+        let _ = c.ask(at)?
+    }
+    if greeting is .Err(f) {
+        c.close()
+        fail f
+    }
+    c
+}
+
+/// Ends the connection.
+pub fn Client.close(move c: Client) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) }
+
+/// Creates a stream.
+pub fn Client.create_stream(mut c: Client, name: str, config: bloodstream.StreamConfig) needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_STREAM_CREATE)
+    c.short(name)?
+    c.out.push_u64_le(config.retain_bytes)
+    c.out.push_u64_le(config.retain_ms)
+    c.out.push_u64_le(config.segment_bytes)
+    c.out.push_u64_le(config.dedupe_ms)
+    let _ = c.ask(at)?
+}
+
+/// Deletes a stream and everything in it.
+pub fn Client.delete_stream(mut c: Client, name: str) needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_STREAM_DELETE)
+    c.short(name)?
+    let _ = c.ask(at)?
+}
+
+/// The state of `stream`, or of the whole server if it is empty, as JSON.
+pub fn Client.info(mut c: Client, stream: str) -> str needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_INFO)
+    c.short(stream)?
+    let b = c.ask(at)?
+    std.bytes.to_str(b) ?? fail garbled()
+}
+
+/// Publishes a batch, all of it or nothing, and answers when it is in the log.
+pub fn Client.publish(mut c: Client, stream: str, drafts: [Draft], terms: Terms = Terms {}) -> Receipt needs { std.sys.Net } fails { Failure } {
+    c.send_publish(stream, drafts, terms)?
+    while c.sent.len() > 1 { let _ = c.published()? }
+    c.published()?
+}
+
+/// Sends a batch without waiting for the answer, which `Client.published` returns.
+pub fn Client.send_publish(mut c: Client, stream: str, drafts: [Draft], terms: Terms = Terms {}) needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_PUBLISH)
+    c.short(stream)?
+    let flags: u8 = 0
+    let expect: Option<u64> = .None
+    if terms.expect_stream is .Some(n) { flags |= bloodstream.EXPECT_STREAM; expect = .Some(n) }
+    if terms.expect_subject is .Some(n) {
+        if expect is .Some(_) { c.out.truncate(at); fail unfit("one expectation at a time") }
+        flags |= bloodstream.EXPECT_SUBJECT
+        expect = .Some(n)
+    }
+    if !terms.consumer.is_empty() { flags |= bloodstream.WITH_SETTLE }
+    c.out.push_byte(flags)
+    if expect is .Some(n) { c.out.push_u64_le(n) }
+    if !terms.consumer.is_empty() {
+        c.short(terms.consumer)?
+        push_leases(mut c.out, terms.leases)
+    }
+    c.out.push_u32_le(drafts.len().to_u32())
+    for d in drafts {
+        if d.subject.len() > 65_535 || d.id.len() > 65_535 || d.payload.len() > bloodstream.MAX_PAYLOAD {
+            c.out.truncate(at)
+            fail unfit("message")
+        }
+        bloodstream.push_entry(mut c.out, d.subject, d.id, d.payload)
+    }
+    if c.out.len() - at - 4 > bloodstream.MAX_FRAME { c.out.truncate(at); fail unfit("batch") }
+    bloodstream.end_frame(mut c.out, at)
+    c.sent.push_back(c.corr)
+    c.flush()?
+}
+
+/// How many batches were sent and not yet answered.
+pub fn Client.unanswered(c: Client) -> u64 { c.sent.len() }
+
+/// The answer to the oldest batch from `Client.send_publish`.
+pub fn Client.published(mut c: Client) -> Receipt needs { std.sys.Net } fails { Failure } {
+    let .Some(corr) = c.sent.pop_front() else { fail unfit("no batch was sent") }
+    let b = c.wait(corr)?
+    let r = std.bytes.Reader.new(b)
+    let receipt = Receipt { first: number(mut r)?, last: number(mut r)?, repeated: 0, seqs: [] }
+    receipt.repeated = (r.u32_le() ?? fail garbled()).to_u64()
+    while r.remaining() > 0 { receipt.seqs.push(number(mut r)?) }
+    receipt
+}
+
+/// Reads messages from `start` on, in the order of the log.
+pub fn Client.fetch(mut c: Client, stream: str, start: Start, how: Reading = Reading {}) -> Fetched
+    needs { std.sys.Net } fails { Failure }
+{
+    let at = c.begin(bloodstream.OP_FETCH)
+    c.short(stream)?
+    push_start(mut c.out, start)
+    c.out.push_u32_le(how.max_bytes.to_u32())
+    c.out.push_u32_le(how.wait_ms.to_u32())
+    c.short(how.filter)?
+    let b = c.ask(at)?
+    if b.len() < 24 { fail garbled() }
+    let next = std.bytes.load_u64_le(b, 0)
+    let last = std.bytes.load_u64_le(b, 8)
+    let first = std.bytes.load_u64_le(b, 16)
+    Fetched { messages: messages(move b, 24, how.filter)?, next, last, first }
+}
+
+/// The last messages of `subject`, oldest first. With the `before` of another page, the ones
+/// before that page.
+pub fn Client.history(mut c: Client, stream: str, subject: str, page: Paging = Paging {}) -> History
+    needs { std.sys.Net } fails { Failure }
+{
+    let at = c.begin(bloodstream.OP_HISTORY)
+    c.short(stream)?
+    c.out.push_u64_le(page.before)
+    c.out.push_u32_le(std.num.min(page.limit, 65_536).to_u32())
+    c.out.push_u32_le(page.max_bytes.to_u32())
+    c.short(subject)?
+    let b = c.ask(at)?
+    if b.len() < 9 { fail garbled() }
+    let older = std.bytes.load_u64_le(b, 0)
+    let truncated = b.byte(8) != 0
+    // A subject of its own, or a fork: the messages keep the subject that they were published to.
+    History { messages: messages(move b, 9, "")?, before: older, truncated }
+}
+
+/// Starts subject `to` from message `at` of `from`, or from its newest one if `at` is 0. Answers
+/// the number of the message where the two part.
+pub fn Client.fork(mut c: Client, stream: str, from: str, to: str, at: u64) -> u64 needs { std.sys.Net } fails { Failure } {
+    let frame = c.begin(bloodstream.OP_FORK)
+    c.short(stream)?
+    c.out.push_u64_le(at)
+    c.short(from)?
+    c.short(to)?
+    let b = c.ask(frame)?
+    if b.len() != 8 { fail garbled() }
+    std.bytes.load_u64_le(b, 0)
+}
+
+/// Creates a work queue over the messages of a stream.
+pub fn Client.create_consumer(mut c: Client, stream: str, name: str, q: Queue = Queue {}) needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_CONSUMER_CREATE)
+    c.short(stream)?
+    c.short(name)?
+    c.short(q.filter)?
+    c.out.push_u64_le(q.lease_ms)
+    c.out.push_u64_le(q.max_deliver)
+    c.out.push_u64_le(q.max_inflight)
+    push_start(mut c.out, q.start)
+    let _ = c.ask(at)?
+}
+
+/// Deletes a consumer. The messages stay.
+pub fn Client.delete_consumer(mut c: Client, stream: str, name: str) needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_CONSUMER_DELETE)
+    c.short(stream)?
+    c.short(name)?
+    let _ = c.ask(at)?
+}
+
+/// Takes messages from a work queue.
+pub fn Client.pull(mut c: Client, stream: str, consumer: str, how: Pulling = Pulling {}) -> Work
+    needs { std.sys.Net } fails { Failure }
+{
+    let at = c.begin(bloodstream.OP_PULL)
+    c.short(stream)?
+    c.short(consumer)?
+    c.out.push_u32_le(how.max.to_u32())
+    c.out.push_u32_le(how.max_bytes.to_u32())
+    c.out.push_u32_le(how.wait_ms.to_u32())
+    let b = c.ask(at)?
+    let lease: u64 = 0
+    let deadline_ms: u64 = 0
+    let attempts: Vec<u32> = []
+    let pos: u64 = 0
+    {
+        let r = std.bytes.Reader.new(b)
+        lease = number(mut r)?
+        deadline_ms = number(mut r)?
+        let n = r.u32_le() ?? fail garbled()
+        for _i in 0..n { attempts.push(r.u32_le() ?? fail garbled()) }
+        pos = r.pos()
+    }
+    let m = messages(move b, pos, "")?
+    if m.len() != attempts.len() { fail garbled() }
+    Work { messages: m, lease, deadline_ms, attempts }
+}
+
+/// Ends, extends or gives back leases, each on its own.
+pub fn Client.settle(mut c: Client, stream: str, consumer: str, verb: Verb, leases: [Lease]) -> Vec<Verdict> needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_SETTLE)
+    c.short(stream)?
+    c.short(consumer)?
+    let (v, arg): (u8, u64) = match verb {
+        .Done => (bloodstream.SETTLE_DONE, 0), .Retry(ms) => (bloodstream.SETTLE_RETRY, ms), .Extend(ms) => (bloodstream.SETTLE_EXTEND, ms),
+    }
+    c.out.push_byte(v)
+    c.out.push_u64_le(arg)
+    push_leases(mut c.out, leases)
+    let b = c.ask(at)?
+    if b.len() != leases.len() { fail garbled() }
+    let out: Vec<Verdict> = []
+    for x in b.view_of() { out.push(match x { 0 => .Held, 1 => .Lost, _ => .Gone }) }
+    out
+}
+
+priv fn garbled() -> Failure { Failure.Garbled { what: "unexpected length" } }
+priv fn unfit(what: str) -> Failure { Failure.Refused { code: .TooLarge, detail: what.clone() } }
+priv fn number(mut r: std.bytes.Reader) -> u64 fails { Failure } { r.u64_le() ?? fail garbled() }
+
+priv fn push_start(mut out: std.bytes.Bytes, s: Start) {
+    let (kind, value): (u8, u64) = match s {
+        .At(n) => (bloodstream.START_SEQ, n), .Time(t) => (bloodstream.START_TIME, t), .New => (bloodstream.START_NEW, 0),
+    }
+    out.push_byte(kind)
+    out.push_u64_le(value)
+}
+
+priv fn push_leases(mut out: std.bytes.Bytes, leases: [Lease]) {
+    out.push_u32_le(leases.len().to_u32())
+    for l in leases {
+        out.push_u64_le(l.seq)
+        out.push_u64_le(l.lease)
+    }
+}
+
+/// The records in `b` from `at` on, checked. Those of the server itself are left out, and with a
+/// `filter` the ones that do not match it.
+priv fn messages(move b: std.bytes.Bytes, at: u64, filter: str) -> Messages fails { Failure } {
+    let records: Vec<bloodstream.Record> = []
+    let pos = at
+    while pos < b.len() {
+        let .Whole(r) = bloodstream.parse(b, pos) else { fail Failure.Garbled { what: "not a record" } }
+        if !r.intact(b) { fail Failure.Garbled { what: "checksum of message ${r.seq}" } }
+        pos += r.len
+        if r.kind != bloodstream.KIND_MESSAGE { continue }
+        if filter.is_empty() || bloodstream.matches(filter, r.subject(b)) { records.push(r) }
+    }
+    Messages { bytes: b, records }
+}
+
+priv fn Client.begin(mut c: Client, op: u8) -> u64 {
+    c.corr = c.corr.wrapping_add(1)
+    bloodstream.begin_frame(mut c.out, c.corr, op)
+}
+
+/// Appends a name. One that does not fit takes the request back.
+priv fn Client.short(mut c: Client, s: str) fails { Failure } {
+    if s.len() > 255 { c.out.clear(); fail unfit("name") }
+    bloodstream.push_short(mut c.out, s)
+}
+
+/// Sends the request that began at `at` and waits for its answer.
+priv fn Client.ask(mut c: Client, at: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { Failure } {
+    bloodstream.end_frame(mut c.out, at)
+    c.flush()?
+    c.wait(c.corr)?
+}
+
+priv fn Client.flush(mut c: Client) needs { std.sys.Net } fails { Failure } {
+    let fd = std.os.from_raw(c.fd)
+    let done = try std.sys.Net.send(fd, c.out)
+    let _ = std.os.into_raw(move fd)
+    c.out.clear()
+    if done is .Err(e) { fail Failure.Lost { why: e.kind.message() } }
+}
+
+priv fn Client.wait(mut c: Client, corr: u32) -> std.bytes.Bytes needs { std.sys.Net } fails { Failure } {
+    for i in 0..c.early.len() {
+        if c.early[i].corr == corr { return open(c.early.remove(i) ?? fail garbled())? }
+    }
+    loop {
+        let a = c.next()?
+        if a.corr == corr { return open(move a)? }
+        c.early.push(move a)
+    }
+}
+
+priv fn open(move a: Answer) -> std.bytes.Bytes fails { Failure } {
+    if a.op != bloodstream.OP_ERROR { return a.body }
+    if a.body.len() < 2 { fail garbled() }
+    let code = bloodstream.Code.from_number(std.bytes.load_u16_le(a.body, 0))
+    fail Failure.Refused { code, detail: a.body.to_str_range(2, a.body.len()) ?? "" }
+}
+
+/// The next answer from the socket.
+priv fn Client.next(mut c: Client) -> Answer needs { std.sys.Net } fails { Failure } {
+    loop {
+        let n = bloodstream.frame_len(c.inbox, 0, bloodstream.MAX_FRAME * 2) ?? fail Failure.Garbled { what: "frame length" }
+        if n > 0 {
+            let corr = std.bytes.load_u32_le(c.inbox, 4)
+            let op = c.inbox.byte(8)
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(c.inbox.view_of()[bloodstream.FRAME_HEADER..n])
+            c.inbox.consume(n)
+            return Answer { corr, op, body }
+        }
+        let fd = std.os.from_raw(c.fd)
+        let got = try std.sys.Net.recv_upto(fd, mut c.inbox, 1_048_576)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(0) => fail Failure.Lost { why: "the server closed it" },
+            .Ok(_) => {},
+            .Err(e) => fail Failure.Lost { why: e.kind.message() },
+        }
+    }
+}

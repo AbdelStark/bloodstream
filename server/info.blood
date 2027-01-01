@@ -1,0 +1,64 @@
+/// What the server tells about itself, as JSON.
+namespace bloodstream.server
+
+@derive(std.Json)
+priv struct ConsumerInfo {
+    name: str
+    filter: str
+    lease_ms: u64
+    max_deliver: u64
+    max_inflight: u64
+    next_seq: u64
+    pending: u64
+}
+
+@derive(std.Json)
+priv struct StreamInfo {
+    name: str
+    first_seq: u64
+    last_seq: u64
+    subjects: u64
+    bytes: u64
+    segments: u64
+    retain_bytes: u64
+    retain_ms: u64
+    segment_bytes: u64
+    dedupe_ms: u64
+    failed: bool
+    consumers: Vec<ConsumerInfo>
+}
+
+@derive(std.Json)
+priv struct ServerInfo {
+    version: str
+    sync: str
+    published: u64
+    delivered: u64
+    streams: Vec<StreamInfo>
+}
+
+/// The server and all streams, or only the stream called `name` if it is not empty.
+priv fn info(e: Engine, name: str) -> str fails { Refused } {
+    let streams: Vec<StreamInfo> = []
+    for t in e.topics {
+        let s = t.stream
+        if name != "" && s.name != name { continue }
+        let consumers: Vec<ConsumerInfo> = []
+        s.consumers.for_each { n, c =>
+            consumers.push(ConsumerInfo {
+                name: n.clone(), filter: std.bytes.to_str(c.config.filter) ?? "", lease_ms: c.config.lease_ms,
+                max_deliver: c.config.max_deliver, max_inflight: c.config.max_inflight,
+                next_seq: c.cursor, pending: c.pending.len(),
+            })
+        }
+        streams.push(StreamInfo {
+            name: s.name.clone(), first_seq: s.first_seq(), last_seq: s.next_seq - 1, subjects: s.subjects.len(),
+            bytes: s.bytes(), segments: s.segments.len(), retain_bytes: s.config.retain_bytes, retain_ms: s.config.retain_ms,
+            segment_bytes: s.config.segment_bytes, dedupe_ms: s.config.dedupe_ms, failed: s.failed, consumers,
+        })
+    }
+    if name != "" && streams.len() == 0 { fail refuse(.NotFound, "stream") }
+    streams.sort_by { a, b => a.name.cmp(b.name) }
+    let sync = match e.sync { .Always => "always", .Interval => "interval", .Never => "never" }
+    std.json.encode(ServerInfo { version: VERSION, sync, published: e.published, delivered: e.delivered, streams })
+}

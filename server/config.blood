@@ -1,7 +1,7 @@
 /// `stream.json`, which marks a directory as a stream and holds its limits.
 namespace bloodstream.server
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct ConfigFile {
     format: u64
     retain_bytes: u64

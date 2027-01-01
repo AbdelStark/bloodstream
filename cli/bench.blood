@@ -1,0 +1,98 @@
+namespace bloodstream.cli
+
+/// Measures a server over its real protocol, from one client thread.
+priv fn bench(a: Bench) needs { std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Problem, bloodstream.client.Failure } {
+    if a.batch == 0 || a.connections == 0 || a.pipeline == 0 || a.messages == 0 { fail problem("the counts must be above 0") }
+    let all = a.mode == "all"
+    if !all && a.mode != "pub" && a.mode != "latency" && a.mode != "sub" && a.mode != "work" { fail problem("--mode is pub, latency, sub, work or all") }
+    let conns: Vec<bloodstream.client.Client> = []
+    for _i in 0..a.connections { conns.push(dial(a.remote)?) }
+    let done = try {
+        conns[0].create_stream(a.stream, bloodstream.StreamConfig {})?
+        let gone = try {
+            if all || a.mode == "latency" { latency(mut conns[0], a, [draft(a.size)])? }
+            let drafts: Vec<bloodstream.client.Draft> = []
+            for _i in 0..a.batch { drafts.push(draft(a.size)) }
+            load(mut conns, a, drafts)?
+            if all || a.mode == "sub" { read_back(mut conns[0], a)? }
+            if all || a.mode == "work" { work_off(mut conns[0], a)? }
+        }
+        conns[0].delete_stream(a.stream)?
+        gone?
+    }
+    for c in move conns { c.close() }
+    done?
+}
+
+priv fn draft(size: u64) -> bloodstream.client.Draft {
+    bloodstream.client.Draft { subject: "bench.load", payload: Vec.filled(size, 120u8) }
+}
+
+priv fn rate(what: str, n: u64, bytes: u64, ns: u64) needs { std.sys.Stdio } {
+    let t = std.num.max(ns, 1)
+    let per_s = n * 1_000_000 / std.num.max(t / 1000, 1)
+    let mib = bytes / 1024 * 1000 / std.num.max(t / 1_000_000, 1) / 1024
+    let _ = print("$what: $n messages in ${ns / 1_000_000} ms, $per_s messages/s, $mib MiB/s of payload\n")
+}
+
+priv fn latency(mut c: bloodstream.client.Client, a: Bench, one: [bloodstream.client.Draft]) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { bloodstream.client.Failure } {
+    let n = std.num.min(a.messages, 2000)
+    let took: Vec<u64> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let t = std.sys.Clock.now()
+        let _ = c.publish(a.stream, one)?
+        took.push(std.sys.Clock.now() - t)
+    }
+    took.sort()
+    let _ = print("latency: $n publishes, one at a time: p50 ${took[n / 2] / 1000} us, p99 ${took[n * 99 / 100] / 1000} us, max ${took[n - 1] / 1000} us\n")
+}
+
+/// Keeps `--pipeline` requests in flight on every connection until all messages are acknowledged.
+priv fn load(mut conns: Vec<bloodstream.client.Client>, a: Bench, drafts: [bloodstream.client.Draft]) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { bloodstream.client.Failure } {
+    let batches = (a.messages + a.batch - 1) / a.batch
+    let sent: u64 = 0
+    let began = std.sys.Clock.now()
+    loop {
+        for c in mut conns {
+            while c.unanswered() < a.pipeline && sent < batches { c.send_publish(a.stream, drafts)?; sent += 1 }
+        }
+        let busy = false
+        for c in mut conns { if c.unanswered() > 0 { let _ = c.published()?; busy = true } }
+        if !busy { break }
+    }
+    rate("publish", batches * a.batch, batches * a.batch * a.size, std.sys.Clock.now() - began)
+}
+
+priv fn read_back(mut c: bloodstream.client.Client, a: Bench) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { bloodstream.client.Failure } {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    let next: u64 = 1
+    let began = std.sys.Clock.now()
+    loop {
+        let f = c.fetch(a.stream, .At(next), max_bytes: 4_194_304)?
+        n += f.messages.len()
+        for i in 0..f.messages.len() { bytes += f.messages.payload(i).len() }
+        next = f.next
+        if next > f.last { break }
+    }
+    rate("read", n, bytes, std.sys.Clock.now() - began)
+}
+
+priv fn work_off(mut c: bloodstream.client.Client, a: Bench) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { bloodstream.client.Failure } {
+    c.create_consumer(a.stream, "bench", max_inflight: 65_536)?
+    let n: u64 = 0
+    let bytes: u64 = 0
+    let began = std.sys.Clock.now()
+    loop {
+        let w = c.pull(a.stream, "bench", max: a.batch, max_bytes: 4_194_304)?
+        if w.messages.len() == 0 { break }
+        let leases: Vec<bloodstream.client.Lease> = []
+        for i in 0..w.messages.len() {
+            leases.push(bloodstream.client.Lease { seq: w.messages.record(i).seq, lease: w.lease })
+            bytes += w.messages.payload(i).len()
+        }
+        let _ = c.settle(a.stream, "bench", .Done, leases)?
+        n += leases.len()
+    }
+    rate("work", n, bytes, std.sys.Clock.now() - began)
+}

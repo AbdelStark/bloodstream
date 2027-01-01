@@ -32,6 +32,7 @@ pub struct Place {
     pub addr: u64
 }
 
+@derive(Copy)
 priv struct Reader {
     base: u64
     fd: i32

@@ -194,7 +194,13 @@ pub fn Stream.history(mut s: Stream, subject: [u8], before: u64, limit: u64, max
     let found = std.bytes.Bytes.new()
     let spans: Vec<(u64, u64)> = []
     while link != 0 && link > first && spans.len() < limit && found.len() < max_bytes {
-        let r = read_record(mut s, link - 1, 1024, mut one)?
+        let r = read_record(mut s, link - 1, 1024, mut one) catch {
+            // A position that the client made up is its own fault, not that of the disk.
+            Damaged { what } => if before != 0 { fail refuse(.BadRequest, what) } else { fail Damaged { what } },
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        }
+        // Links lead back. Bytes in a payload can look like a record that says otherwise.
+        if r.prev >= link { fail refuse(.BadRequest, "position") }
         if r.kind == bloodstream.KIND_MESSAGE {
             if found.len() > 0 && found.len() + r.len > max_bytes { break }
             spans.push((found.len(), r.len))
@@ -216,7 +222,7 @@ pub fn Stream.history(mut s: Stream, subject: [u8], before: u64, limit: u64, max
 /// From then on the history of `to` is that of `from` up to this message, and then its own. Costs
 /// one small record, however long the history is. Answers the number of the fork point.
 pub fn Stream.fork(mut s: Stream, from: [u8], at: u64, to: [u8]) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused }
+    needs { std.sys.Fs } fails { std.sys.IoError, Refused }
 {
     if !bloodstream.is_subject(to) { fail refuse(.BadRequest, "not a subject") }
     if s.head(to) is .Some(_) { fail refuse(.Exists, "subject") }

@@ -1,0 +1,542 @@
+/// The server without sockets: streams, the requests on them, and the requests that wait.
+///
+/// The caller works in rounds. `handle` takes requests, `settle_round` commits what they wrote,
+/// answers the requests that were waiting for messages and commits again. Only then may the bytes
+/// in `Conn.out` be sent.
+namespace bloodstream.server
+
+pub const VERSION: str = "0.1.0"
+
+/// One client.
+pub struct Conn {
+    /// The socket, or -1 for a free slot.
+    pub fd: i32
+    /// Tells this client from an earlier one in the same slot.
+    pub gen: u64
+    pub inbox: std.bytes.Bytes
+    pub out: std.bytes.Bytes
+    /// Bytes of `out` that were sent.
+    pub sent: u64
+    /// The connection is to be closed without sending the rest of `out`.
+    pub broken: bool
+    /// The socket is full.
+    pub blocked: bool
+    /// The loop waits for room in the socket instead of for requests.
+    pub draining: bool
+    /// The inbox holds requests that were not looked at, because too many answers are unsent.
+    pub held: bool
+    /// Answers wait until `out` has been sent.
+    pub choked: bool
+    priv greeted: bool
+    /// Where the last fetch of this client ended.
+    priv topic: u64
+    priv place: Place
+    /// Requests of this client that wait.
+    priv parked: u64
+    /// Streams this client wrote to in this round. If their commit fails it must not be answered.
+    priv wrote: Vec<u64>
+}
+
+/// A new client on socket `fd`.
+pub fn Conn.new(fd: i32, gen: u64) -> Conn {
+    Conn {
+        fd, gen, inbox: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), sent: 0, broken: false, blocked: false,
+        draining: false, held: false, choked: false,
+        greeted: false, topic: 0, place: Place { seq: 0, addr: 0 }, parked: 0, wrote: [],
+    }
+}
+
+priv enum Want {
+    Fetch { place: Place, filter: Vec<u8>, max_bytes: u64 }
+    Pull { consumer: str, max: u64, max_bytes: u64 }
+}
+
+/// A request that could not be answered at once.
+priv struct Waiter {
+    slot: u64
+    gen: u64
+    corr: u32
+    /// Monotonic milliseconds at which an empty answer is due.
+    until: u64
+    want: Want
+}
+
+priv struct Topic {
+    /// Never used twice.
+    id: u64
+    stream: Stream
+    waiters: Vec<Waiter>
+    /// Look at the waiters in this round.
+    stir: bool
+    /// When to look at them even if nothing happens, in monotonic milliseconds.
+    wake: u64
+}
+
+/// The time, read once for each round.
+@derive(Copy)
+pub struct Now {
+    /// Microseconds since 1970.
+    pub wall: u64
+    /// Milliseconds on a clock that is never set.
+    pub mono: u64
+}
+
+/// All streams of a server.
+pub struct Engine {
+    priv dir: str
+    priv sync: Sync
+    priv token: str
+    priv topics: Vec<Topic>
+    priv next_id: u64
+    /// Requests that waited on a stream that was deleted.
+    priv orphans: Vec<Waiter>
+    pub published: u64
+    pub delivered: u64
+}
+
+/// Requests that one client may leave waiting.
+priv const MAX_PARKED: u64 = 1024
+/// Most bytes of records in one answer.
+priv const MAX_REPLY: u64 = 8_388_608
+
+/// Opens every stream below `dir`.
+pub fn open_engine(dir: str, sync: Sync, token: str, now: u64) -> Engine
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged }
+{
+    let e = Engine { dir: dir.clone(), sync, token: token.clone(), topics: [], next_id: 1, orphans: [], published: 0, delivered: 0 }
+    std.sys.Fs.make_dir_all("$dir/streams")?
+    for d in std.sys.Fs.list("$dir/streams")? {
+        if !bloodstream.is_name(d.name) || !std.sys.Fs.exists("$dir/streams/${d.name}/stream.json")? { continue }
+        add_topic(mut e, open_stream("$dir/streams/${d.name}", d.name, sync, now)?)
+    }
+    e
+}
+
+priv fn add_topic(mut e: Engine, move s: Stream) {
+    e.topics.push(Topic { id: e.next_id, stream: move s, waiters: [], stir: false, wake: std.u64.MAX })
+    e.next_id += 1
+}
+
+/// Commits and closes everything.
+pub fn Engine.close(move e: Engine) -> bool needs { std.sys.Fs } {
+    let good = true
+    for t in move e.topics {
+        let s = t.stream
+        let ok = try { s.commit()?; s.flush()?; true } catch { std.sys.IoError { .. } => false }
+        good = good && ok
+        s.close()
+    }
+    good
+}
+
+priv fn find_topic(e: Engine, name: [u8]) -> u64 fails { Refused } {
+    for i in 0..e.topics.len() { if std.bytes.eq(e.topics[i].stream.name, name) { return i } }
+    fail refuse(.NotFound, "stream")
+}
+
+priv fn has_topic(e: Engine, name: str) -> bool {
+    for t in e.topics { if t.stream.name == name { return true } }
+    false
+}
+
+priv fn bad() -> Refused { refuse(.BadRequest, "malformed request") }
+
+/// Answers the request in `b`, a whole frame, or parks it.
+pub fn Engine.handle(mut e: Engine, mut c: Conn, slot: u64, b: [u8], now: Now)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
+{
+    let corr = std.bytes.load_u32_le(b, 4)
+    let op = b[8]
+    let at = bloodstream.begin_frame(mut c.out, corr, op | bloodstream.OP_REPLY)
+    let refused: Option<Refused> = try {
+        let parked = dispatch(mut e, mut c, slot, corr, op, b, now)?
+        if parked { c.out.truncate(at); return }
+        .None
+    } catch {
+        Refused { code, detail } => .Some(Refused { code, detail }),
+        std.sys.IoError { path, kind } => .Some(storage("$path: ${kind.message()}")),
+        Damaged { what } => .Some(storage(what)),
+    }
+    if refused is .Some(r) {
+        c.out.truncate(at)
+        push_refusal(mut c.out, corr, r)
+    } else {
+        bloodstream.end_frame(mut c.out, at)
+    }
+}
+
+priv fn storage(what: str) -> Refused needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodstream: $what")
+    Refused { code: .Storage, detail: what.clone() }
+}
+
+priv fn push_refusal(mut out: std.bytes.Bytes, corr: u32, r: Refused) {
+    let at = bloodstream.begin_frame(mut out, corr, bloodstream.OP_ERROR)
+    out.push_u16_le(r.code.number())
+    out.push_str(r.detail)
+    bloodstream.end_frame(mut out, at)
+}
+
+/// Does what the request asks and appends the body of the answer. Answers whether it was parked instead.
+priv fn dispatch(mut e: Engine, mut c: Conn, slot: u64, corr: u32, op: u8, b: [u8], now: Now) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { Refused, std.sys.IoError, Damaged }
+{
+    let r = std.bytes.Reader.new(b[bloodstream.FRAME_HEADER..b.len()])
+    if op == bloodstream.OP_HELLO {
+        let version = r.u16_le() ?? 0
+        let token = text(mut r)?
+        if version != bloodstream.PROTOCOL_VERSION { fail refuse(.BadRequest, "protocol version") }
+        if !std.crypto.ct_eq(token, e.token) { fail refuse(.Unauthorized, "token") }
+        c.greeted = true
+        c.out.push_u16_le(bloodstream.PROTOCOL_VERSION)
+        c.out.push_str(VERSION)
+        return false
+    }
+    if !c.greeted && !e.token.is_empty() { fail refuse(.Unauthorized, "say hello with a token first") }
+    if op == bloodstream.OP_STREAM_CREATE {
+        create(mut e, mut r, now)?
+        return false
+    }
+    let name = text(mut r)?
+    if op == bloodstream.OP_INFO {
+        c.out.push_str(info(e, name)?)
+        return false
+    }
+    let i = find_topic(e, name)?
+    if e.topics[i].stream.failed { fail refuse(.Storage, "the stream is closed after a disk error") }
+    if op == bloodstream.OP_STREAM_DELETE {
+        let t = e.topics.swap_remove(i) catch { std.NotFound {} => fail bad() }
+        e.orphans.append_move(t.waiters)
+        delete_stream(t.stream)?
+        return false
+    }
+    let writes = op == bloodstream.OP_PUBLISH || op == bloodstream.OP_SETTLE || op == bloodstream.OP_FORK
+        || op == bloodstream.OP_CONSUMER_CREATE || op == bloodstream.OP_CONSUMER_DELETE
+    if writes {
+        e.topics[i].stir = true
+        if !c.wrote.contains(e.topics[i].id) { c.wrote.push(e.topics[i].id) }
+    }
+    match op {
+        5 => {
+            let n = publish(mut e.topics[i].stream, mut c, b, mut r)?
+            e.published += n
+        },
+        6 => return fetch(mut e.topics[i], mut c, slot, corr, mut r, now)?,
+        7 => {
+            let before = r.u64_le() ?? fail bad()
+            let limit = (r.u32_le() ?? fail bad()).to_u64()
+            let max_bytes = (r.u32_le() ?? fail bad()).to_u64()
+            let subject = text(mut r)?
+            let at = c.out.len()
+            c.out.push_u64_le(0)
+            c.out.push_byte(0)
+            // A page can start in this round's own messages.
+            e.topics[i].stream.commit()?
+            let page = e.topics[i].stream.history(subject, before, std.num.min(limit, 65_536), std.num.min(max_bytes, MAX_REPLY), mut c.out)?
+            c.out.put_u64_le(at, page.before)
+            c.out.set(at + 8, if page.truncated { 1 } else { 0 })
+        },
+        8 => {
+            let at = r.u64_le() ?? fail bad()
+            let from = text(mut r)?
+            let to = text(mut r)?
+            let seq = e.topics[i].stream.fork(from, at, to)?
+            c.out.push_u64_le(seq)
+        },
+        9 => {
+            let consumer = text(mut r)?
+            let filter = text(mut r)?
+            let config = bloodstream.ConsumerConfig {
+                filter: std.bytes.of_str(filter),
+                lease_ms: r.u64_le() ?? fail bad(),
+                max_deliver: r.u64_le() ?? fail bad(),
+                max_inflight: r.u64_le() ?? fail bad(),
+            }
+            let start = r.u8() ?? fail bad()
+            let value = r.u64_le() ?? fail bad()
+            e.topics[i].stream.commit()?
+            let place = starting_place(mut e.topics[i].stream, start, value)?
+            e.topics[i].stream.create_consumer(consumer, move config, place.seq)?
+            c.out.push_u64_le(place.seq)
+        },
+        10 => e.topics[i].stream.delete_consumer(text(mut r)?)?,
+        11 => {
+            let consumer = text(mut r)?
+            let max = (r.u32_le() ?? fail bad()).to_u64()
+            let max_bytes = (r.u32_le() ?? fail bad()).to_u64()
+            let wait = (r.u32_le() ?? fail bad()).to_u64()
+            if !e.topics[i].stream.consumers.contains_str(consumer) { fail refuse(.NotFound, "consumer") }
+            let want = Want.Pull { consumer, max: std.num.clamp(max, 1, 65_536), max_bytes: std.num.clamp(max_bytes, 1, MAX_REPLY) }
+            park(mut e.topics[i], mut c, slot, corr, now.mono + wait, move want)?
+            return true
+        },
+        12 => {
+            let consumer = text(mut r)?
+            let verb = r.u8() ?? fail bad()
+            let arg = r.u64_le() ?? fail bad()
+            let leases = take_leases(mut r)?
+            e.topics[i].stream.settle(consumer, verb, arg, leases, now.wall / 1000, mut c.out)?
+        },
+        _ => fail refuse(.BadRequest, "unknown operation"),
+    }
+    false
+}
+
+/// The next short text of a request.
+priv fn text(mut r: std.bytes.Reader) -> str fails { Refused } {
+    let n = (r.u8() ?? fail bad()).to_u64()
+    let b = r.take(n) ?? fail bad()
+    std.bytes.to_str(b) ?? fail bad()
+}
+
+priv fn take_leases(mut r: std.bytes.Reader) -> Vec<Lease> fails { Refused } {
+    let n = (r.u32_le() ?? fail bad()).to_u64()
+    if r.remaining() < n * 16 { fail bad() }
+    let out: Vec<Lease> = Vec.with_capacity(n)
+    for _i in 0..n { out.push(Lease { seq: r.u64_le() ?? 0, lease: r.u64_le() ?? 0 }) }
+    out
+}
+
+priv fn create(mut e: Engine, mut r: std.bytes.Reader, now: Now) needs { std.sys.Fs, std.sys.Random } fails { Refused, std.sys.IoError, Damaged } {
+    let name = text(mut r)?
+    let config = bloodstream.StreamConfig {
+        retain_bytes: r.u64_le() ?? fail bad(),
+        retain_ms: r.u64_le() ?? fail bad(),
+        segment_bytes: r.u64_le() ?? fail bad(),
+        dedupe_ms: r.u64_le() ?? fail bad(),
+    }
+    if !bloodstream.is_name(name) { fail refuse(.BadRequest, "not a stream name") }
+    if config.segment_bytes == 0 { config.segment_bytes = bloodstream.StreamConfig {}.segment_bytes }
+    if config.segment_bytes < 65_536 || config.segment_bytes > 4_294_967_296 { fail refuse(.BadRequest, "segment size") }
+    if config.dedupe_ms > 86_400_000 || config.retain_ms > 3_153_600_000_000 { fail refuse(.BadRequest, "stream limits") }
+    if has_topic(e, name) { fail refuse(.Exists, "stream") }
+    add_topic(mut e, create_stream("${e.dir}/streams/$name", name, config, e.sync, now.wall)?)
+}
+
+priv fn publish(mut s: Stream, mut c: Conn, b: [u8], mut r: std.bytes.Reader) -> u64 fails { Refused } {
+    let flags = r.u8() ?? fail bad()
+    let p = Publish { flags, expect: 0, consumer: "", leases: [], entries: [] }
+    if flags & (bloodstream.EXPECT_STREAM | bloodstream.EXPECT_SUBJECT) != 0 { p.expect = r.u64_le() ?? fail bad() }
+    if flags & bloodstream.WITH_SETTLE != 0 {
+        p.consumer = text(mut r)?
+        p.leases = take_leases(mut r)?
+    }
+    let n = (r.u32_le() ?? fail bad()).to_u64()
+    if n > bloodstream.MAX_BATCH { fail refuse(.TooLarge, "batch") }
+    p.entries.reserve(n)
+    let at = bloodstream.FRAME_HEADER + r.pos()
+    for _i in 0..n {
+        let entry = bloodstream.entry_at(b, at) ?? fail bad()
+        p.entries.push(entry)
+        at = entry.end()
+    }
+    if at != b.len() { fail bad() }
+    let seqs: Vec<u64> = Vec.with_capacity(n)
+    let done = s.publish(b, p, mut seqs)?
+    c.out.push_u64_le(done.first)
+    c.out.push_u64_le(done.last)
+    c.out.push_u32_le(done.repeated.to_u32())
+    if done.repeated > 0 { for q in seqs { c.out.push_u64_le(q) } }
+    n - done.repeated
+}
+
+/// The place that a `START_*` and its value name.
+priv fn starting_place(mut s: Stream, start: u8, value: u64) -> Place needs { std.sys.Fs } fails { Refused, std.sys.IoError, Damaged } {
+    match start {
+        0 => {
+            if value > s.seen.seq + 1 { fail Refused { code: .BadRequest, detail: "the stream ends at ${s.seen.seq}" } }
+            s.locate(value)?
+        },
+        1 => s.locate_time(value)?,
+        2 => Place { seq: s.seen.seq + 1, addr: s.seen.addr },
+        _ => fail bad(),
+    }
+}
+
+priv fn fetch(mut t: Topic, mut c: Conn, slot: u64, corr: u32, mut r: std.bytes.Reader, now: Now) -> bool
+    needs { std.sys.Fs } fails { Refused, std.sys.IoError, Damaged }
+{
+    let start = r.u8() ?? fail bad()
+    let value = r.u64_le() ?? fail bad()
+    let max_bytes = (r.u32_le() ?? fail bad()).to_u64()
+    let wait = (r.u32_le() ?? fail bad()).to_u64()
+    let filter = text(mut r)?
+    if !bloodstream.is_filter(filter) { fail refuse(.BadRequest, "not a filter") }
+    let known = start == bloodstream.START_SEQ && c.topic == t.id && c.place.seq == value && c.place.addr >= t.stream.first_addr()
+    let place = if known { c.place } else { starting_place(mut t.stream, start, value)? }
+    let want = Want.Fetch { place, filter: std.bytes.of_str(filter), max_bytes: std.num.clamp(max_bytes, 1, MAX_REPLY) }
+    park(mut t, mut c, slot, corr, now.mono + wait, move want)?
+    true
+}
+
+/// Every read waits until the round is committed, so nobody sees what could still be lost.
+priv fn park(mut t: Topic, mut c: Conn, slot: u64, corr: u32, until: u64, move want: Want) fails { Refused } {
+    if c.parked >= MAX_PARKED { fail refuse(.BadRequest, "too many waiting requests") }
+    c.parked += 1
+    t.stir = true
+    t.waiters.push(Waiter { slot, gen: c.gen, corr, until, want: move want })
+}
+
+/// Commits what the round wrote and answers the requests that can be answered now. Answers the
+/// monotonic time in milliseconds at which there is more to do, `now.mono` for at once.
+pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let next = std.u64.MAX
+    for w in move std.mem.take(mut e.orphans) {
+        if !is_there(conns, w) { continue }
+        push_refusal(mut conns[w.slot].out, w.corr, refuse(.NotFound, "stream"))
+        conns[w.slot].parked -= 1
+    }
+    let relieved = false
+    for c in mut conns { if c.choked && c.out.len() == 0 { c.choked = false; relieved = true } }
+    if relieved { for t in mut e.topics { if t.waiters.len() > 0 { t.stir = true } } }
+    for i in 0..e.topics.len() {
+        if !e.topics[i].stir && e.topics[i].wake > now.mono {
+            next = std.num.min(next, e.topics[i].wake)
+            continue
+        }
+        commit_topic(mut e.topics[i], mut conns)
+        let n = answer(mut e.topics[i], mut conns, now)
+        e.delivered += n
+        // Leases that were handed out, and dead letters.
+        commit_topic(mut e.topics[i], mut conns)
+        next = std.num.min(next, e.topics[i].wake)
+    }
+    for c in mut conns { c.wrote.clear() }
+    next
+}
+
+priv fn commit_topic(mut t: Topic, mut conns: Vec<Conn>) needs { std.sys.Fs, std.sys.Stdio } {
+    if !t.stream.failed {
+        let done = try t.stream.commit()
+        let .Err(err) = done else { return }
+        let _ = storage("stream ${t.stream.name}: ${err.path}: ${err.kind.message()}; closed until restart")
+    }
+    if t.stream.failed {
+        // The outcome of these requests is unknown, and a lost connection says just that.
+        for c in mut conns { if c.wrote.contains(t.id) { c.broken = true } }
+    }
+}
+
+/// Whether the client that sent `w` is still connected.
+priv fn is_there(conns: Vec<Conn>, w: Waiter) -> bool {
+    w.slot < conns.len() && conns[w.slot].gen == w.gen && conns[w.slot].fd != -1
+}
+
+/// Answers the waiters of `t` that have something to get or whose time is up, and answers how many
+/// messages workers received.
+priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let delivered: u64 = 0
+    let hot = false
+    let wake = std.u64.MAX
+    let kept: Vec<Waiter> = []
+    for w in move std.mem.take(mut t.waiters) {
+        if !is_there(conns, w) { continue }
+        // A client that does not read gets nothing more until it does.
+        if conns[w.slot].out.len() > MAX_REPLY * 2 { conns[w.slot].choked = true; kept.push(move w); continue }
+        let at = conns[w.slot].out.len()
+        let op = if w.want is .Fetch { .. } { bloodstream.OP_FETCH } else { bloodstream.OP_PULL }
+        let _ = bloodstream.begin_frame(mut conns[w.slot].out, w.corr, op | bloodstream.OP_REPLY)
+        let over = now.mono >= w.until
+        let again = false
+        let refused: Option<Refused> = .None
+        let done = try {
+            if t.stream.failed { fail refuse(.Storage, "the stream is closed after a disk error") }
+            match w.want {
+                .Fetch { place, filter, max_bytes } => {
+                    let to = fetch_reply(mut t.stream, place, filter, max_bytes, over, mut conns[w.slot].out)?
+                    conns[w.slot].topic = t.id
+                    conns[w.slot].place = to.0
+                    again = to.0.seq <= t.stream.seen.seq
+                    w.want = .Fetch { place: to.0, filter: filter.clone(), max_bytes }
+                    to.1
+                },
+                .Pull { consumer, max, max_bytes } => {
+                    let got = pull_reply(mut t.stream, consumer, max, max_bytes, over, now.wall / 1000, mut conns[w.slot].out)?
+                    delivered += got.0
+                    again = got.1
+                    got.0 > 0 || over
+                },
+            }
+        } catch {
+            Refused { code, detail } => { refused = .Some(Refused { code, detail }); true },
+            std.sys.IoError { path, kind } => { refused = .Some(storage("$path: ${kind.message()}")); true },
+            Damaged { what } => { refused = .Some(storage(what)); true },
+        }
+        if done {
+            if refused is .Some(r) {
+                conns[w.slot].out.truncate(at)
+                push_refusal(mut conns[w.slot].out, w.corr, r)
+            } else {
+                bloodstream.end_frame(mut conns[w.slot].out, at)
+            }
+            conns[w.slot].parked -= 1
+        } else {
+            conns[w.slot].out.truncate(at)
+            if again { hot = true }
+            wake = std.num.min(wake, w.until)
+            if w.want is .Pull { consumer, .. } {
+                if t.stream.consumers.get_view(consumer) is .Some(c) {
+                    let ms = c.next_due.saturating_sub(now.wall / 1000)
+                    if c.next_due != std.u64.MAX { wake = std.num.min(wake, now.mono + std.num.max(ms, 1)) }
+                }
+            }
+            kept.push(move w)
+        }
+    }
+    t.waiters = kept
+    t.stir = hot
+    t.wake = if hot { now.mono } else { wake }
+    delivered
+}
+
+/// Appends the body of a fetch answer. Answers where the reader is now, and whether there is
+/// something to send.
+priv fn fetch_reply(mut s: Stream, place: Place, filter: [u8], max_bytes: u64, over: bool, mut out: std.bytes.Bytes) -> (Place, bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Damaged }
+{
+    let at = out.len()
+    out.push_u64_le(0)
+    out.push_u64_le(s.seen.seq)
+    out.push_u64_le(s.first_seq())
+    let from = if place.addr < s.first_addr() { s.locate(place.seq)? } else { place }
+    let to = s.fetch(from, filter, max_bytes, mut out)?
+    // Control records alone are not worth an answer.
+    if to.seq == from.seq { out.truncate(at + 24) }
+    out.put_u64_le(at, to.seq)
+    (to, over || out.len() > at + 24)
+}
+
+/// Appends the body of a pull answer. Answers the number of messages, and whether a look at the
+/// rest of the log could find more.
+priv fn pull_reply(mut s: Stream, consumer: str, max: u64, max_bytes: u64, over: bool, now_ms: u64, mut out: std.bytes.Bytes) -> (u64, bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused }
+{
+    let records = std.bytes.Bytes.new()
+    let p = s.pull(consumer, max, max_bytes, now_ms, mut records)?
+    let n = p.attempts.len()
+    out.push_u64_le(p.lease)
+    out.push_u64_le(p.deadline)
+    out.push_u32_le(n.to_u32())
+    for a in p.attempts { out.push_u32_le(a) }
+    out.push_bytes(records)
+    (n, p.more)
+}
+
+/// Housekeeping, about once a second: old segments go, and message ids that are past their window.
+/// With `Sync.Interval`, `flush_due` also waits for the disk.
+pub fn Engine.tidy(mut e: Engine, now: Now, flush_due: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    for t in mut e.topics {
+        if t.stream.failed { continue }
+        t.stream.tick(now.wall)
+        let done = try {
+            if flush_due && t.stream.sync == .Interval { t.stream.flush()? }
+            let _ = t.stream.retain()?
+        }
+        if done is .Err(err) { let _ = storage("stream ${t.stream.name}: ${err.path}: ${err.kind.message()}") }
+    }
+}
+
+/// Sets the clock of every stream.
+pub fn Engine.set_time(mut e: Engine, now: Now) {
+    for t in mut e.topics { t.stream.tick(now.wall) }
+}

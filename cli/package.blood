@@ -1,5 +1,11 @@
+/// The `bloodstream` program: the server, and commands for people, scripts and agents.
 Package {
     name: "bloodstream_cli"
     version: "0.1.0"
-    caps: []
+    caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Process, .Env]
+    deps: [
+        Dep { name: "bloodstream", source: .Path { path: "../core" } }
+        Dep { name: "bloodstream_client", source: .Path { path: "../client" }, caps: [.Net] }
+        Dep { name: "bloodstream_server", source: .Path { path: "../server" }, caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Process] }
+    ]
 }

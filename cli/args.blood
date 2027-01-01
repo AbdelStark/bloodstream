@@ -1,0 +1,212 @@
+/// The commands. Messages are printed as JSON, one per line, so that every tool can read them.
+namespace bloodstream.cli
+
+/// Event streaming for agents.
+@derive(cli.Command)
+@cli.Command(name: "bloodstream", version: "0.1.0", about: "Event streaming for agents: one durable log, work queues and forkable histories")
+pub enum Command {
+    /// Run the server.
+    Serve(Serve)
+    /// Create a stream.
+    Create(Create)
+    /// Delete a stream and all of its messages.
+    Delete(Delete)
+    /// Show the state of the server or of one stream.
+    Info(Info)
+    /// Publish one message, or one for every line of standard input.
+    Pub(Pub)
+    /// Print the messages of a stream.
+    Sub(Sub)
+    /// Print the history of one subject.
+    History(HistoryArgs)
+    /// Start a subject from a point in the history of another one.
+    Fork(Fork)
+    /// Create a work queue over a stream.
+    Consumer(ConsumerArgs)
+    /// Take messages from a work queue.
+    Pull(Pull)
+    /// Finish, give back or keep a message from a work queue.
+    Settle(SettleArgs)
+    /// Measure a running server.
+    Bench(Bench)
+}
+
+/// Where the server is.
+@derive(cli.Command)
+pub struct Remote {
+    @cli.Command(short: "s", help: "address of the server", default: "127.0.0.1:7433")
+    pub server: str
+    @cli.Command(help: "token of the server; default is the environment variable BLOODSTREAM_TOKEN", default: "")
+    pub token: str
+}
+
+@derive(cli.Command)
+pub struct Serve {
+    @cli.Command(short: "d", help: "directory for the data", default: "./bloodstream-data")
+    pub dir: str
+    @cli.Command(short: "l", help: "address to listen on", default: "127.0.0.1:7433")
+    pub listen: str
+    @cli.Command(help: "always: flush to the disk before every answer. interval: every 100 ms. never: leave it to the system", default: "always")
+    pub sync: str
+    @cli.Command(help: "token that clients must send; default is the environment variable BLOODSTREAM_TOKEN", default: "")
+    pub token: str
+}
+
+@derive(cli.Command)
+pub struct Create {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(help: "drop the oldest messages above this size; 0 for no limit", default: "0")
+    pub retain_bytes: u64
+    @cli.Command(help: "drop messages older than this; 0 for no limit", default: "0")
+    pub retain_ms: u64
+    @cli.Command(help: "size of one file of the log", default: "268435456")
+    pub segment_bytes: u64
+    @cli.Command(help: "how long a message id is remembered", default: "120000")
+    pub dedupe_ms: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Delete {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(help: "confirm that the messages can go")
+    pub yes: bool
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Info {
+    @cli.Command(positional: true, help: "name of the stream; all of them without it")
+    pub stream: Option<str>
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Pub {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(positional: true, help: "subject, such as run.42.step")
+    pub subject: str
+    @cli.Command(positional: true, help: "payload; standard input without it", allow_hyphen_values: true)
+    pub payload: Option<str>
+    @cli.Command(help: "message id: publishing it again has no effect", default: "")
+    pub id: str
+    @cli.Command(help: "one message for every line of standard input")
+    pub lines: bool
+    @cli.Command(help: "publish only if the newest message of the subject has this number; 0 for a new subject")
+    pub expect: Option<u64>
+    @cli.Command(help: "work queue that --done belongs to", default: "")
+    pub consumer: str
+    @cli.Command(help: "SEQ:LEASE of a pulled message that is done once this one is in the log")
+    pub done: Vec<str>
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Sub {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(short: "f", help: "subjects to print: * matches one token, > the rest", default: ">")
+    pub filter: str
+    @cli.Command(help: "sequence number to start with, or new", default: "1")
+    pub from: str
+    @cli.Command(short: "F", help: "wait for more at the end")
+    pub follow: bool
+    @cli.Command(short: "n", help: "stop after this many messages; 0 for no limit", default: "0")
+    pub count: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct HistoryArgs {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(positional: true, help: "the subject")
+    pub subject: str
+    @cli.Command(short: "n", help: "print the last messages only; 0 for all", default: "0")
+    pub count: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Fork {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(positional: true, help: "subject to start from")
+    pub from: str
+    @cli.Command(positional: true, help: "the new subject")
+    pub to: str
+    @cli.Command(help: "number of the last message to keep; 0 for the newest", default: "0")
+    pub at: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct ConsumerArgs {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(positional: true, help: "name of the work queue")
+    pub name: str
+    @cli.Command(short: "f", help: "subjects to hand out", default: ">")
+    pub filter: str
+    @cli.Command(help: "time that a worker has for a message", default: "30000")
+    pub lease_ms: u64
+    @cli.Command(help: "attempts before a message goes to $$dead.NAME.SUBJECT; 0 for no limit", default: "0")
+    pub max_deliver: u64
+    @cli.Command(help: "most messages that are out at the same time", default: "1024")
+    pub max_inflight: u64
+    @cli.Command(help: "sequence number to start with, or new", default: "1")
+    pub from: str
+    @cli.Command(help: "delete the work queue instead")
+    pub delete: bool
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Pull {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(positional: true, help: "name of the work queue")
+    pub consumer: str
+    @cli.Command(short: "n", help: "most messages to take", default: "1")
+    pub count: u64
+    @cli.Command(short: "w", help: "wait this long for the first one", default: "0")
+    pub wait_ms: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct SettleArgs {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(positional: true, help: "name of the work queue")
+    pub consumer: str
+    @cli.Command(positional: true, help: "done, retry or extend")
+    pub verb: str
+    @cli.Command(positional: true, help: "SEQ:LEASE, as pull printed them")
+    pub lease: Vec<str>
+    @cli.Command(help: "delay of the retry, or new length of the lease", default: "0")
+    pub ms: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Bench {
+    @cli.Command(help: "what to measure: pub, latency, sub, work or all", default: "all")
+    pub mode: str
+    @cli.Command(short: "n", help: "messages", default: "1000000")
+    pub messages: u64
+    @cli.Command(short: "b", help: "messages in one request", default: "100")
+    pub batch: u64
+    @cli.Command(help: "bytes of payload", default: "256")
+    pub size: u64
+    @cli.Command(short: "c", help: "connections", default: "8")
+    pub connections: u64
+    @cli.Command(short: "p", help: "requests in flight on each connection", default: "4")
+    pub pipeline: u64
+    @cli.Command(help: "stream to use; it is created, and deleted in the end", default: "bench")
+    pub stream: str
+    pub remote: Remote
+}

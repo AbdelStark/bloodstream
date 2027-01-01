@@ -2,6 +2,6 @@
 Package {
     name: "bloodstream_server"
     version: "0.1.0"
-    caps: [.Fs, .Net, .Clock, .Random, .Process]
+    caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Process]
     deps: [Dep { name: "bloodstream", source: .Path { path: "../core" } }]
 }
