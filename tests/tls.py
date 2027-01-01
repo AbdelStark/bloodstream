@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as d, Server() as s, s.client() as c:
     text = open(os.path.join(os.path.dirname(__file__), "..", "deploy", "haproxy.cfg")).read()
     outside, inside = free_port(), free_port()
     for old, new in {
-        "primary.example.com:7443": f"localhost:{outside}", ":7443 ssl": f"127.0.0.1:{outside} ssl", "/etc/haproxy/bloodstream.pem": f"{d}/pem", "127.0.0.1:7433": f"127.0.0.1:{s.port}",
+        "primary.example.com:7443": f"127.0.0.1:{outside}", ":7443 ssl": f"127.0.0.1:{outside} ssl", "/etc/haproxy/bloodstream.pem": f"{d}/pem", "127.0.0.1:7433": f"127.0.0.1:{s.port}",
         "127.0.0.1:7434": f"127.0.0.1:{inside}",
         "/etc/ssl/certs/ca-certificates.crt": f"{d}/cert", "verifyhost primary.example.com": "verifyhost localhost",
     }.items():
