@@ -17,7 +17,7 @@ jobs:
         run:
           - python3 tests/soak.py ./bloodstream 45
           - python3 tests/fuzz.py ./bloodstream 1800
-          - blood test server --engine native --seeds 20000 --skip-tag slow
+          - blood test server --engine native --seeds 10000 --timeout 3000
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
