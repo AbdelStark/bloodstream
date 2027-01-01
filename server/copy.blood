@@ -24,7 +24,7 @@ pub fn Stream.ship(mut s: Stream, addr: u64, max_bytes: u64, mut out: std.bytes.
     let end = s.shippable()
     if from >= end { return piece }
     let start = out.len()
-    let want = std.num.max(max_bytes, CHUNK)
+    let want = std.num.max(max_bytes, 64)
     let at = if from == base { start + SEGMENT_HEADER } else { start }
     let good = start
     loop {

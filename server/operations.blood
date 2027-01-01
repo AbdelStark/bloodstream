@@ -205,7 +205,7 @@ pub fn Stream.history(mut s: Stream, subject: [u8], before: u64, limit: u64, max
     while link != 0 && link > first && spans.len() < limit && found.len() < max_bytes {
         let r = read_record(mut s, link - 1, 1024, mut one) catch {
             // A position that the client made up is its own fault, not that of the disk.
-            Damaged { what } => if before != 0 { fail refuse(.BadRequest, what) } else { fail Damaged { what } },
+            Damaged { what } => if before != 0 { fail refuse(.BadRequest, "position") } else { fail Damaged { what } },
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
         }
         // Links lead back. Bytes in a payload can look like a record that says otherwise.

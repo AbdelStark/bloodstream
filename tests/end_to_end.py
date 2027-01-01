@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import random
-import resource
 import shutil
 import signal
 import socket
@@ -21,64 +20,7 @@ import traceback
 import urllib.error
 import urllib.request
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "clients", "python"))
-import bloodstream as bs  # noqa: E402
-
-PROGRAM = sys.argv[1]
-
-
-class Server:
-    def __init__(self, *args, env=None, file_limit=None):
-        self.dir = tempfile.TemporaryDirectory(prefix="bloodstream-")
-        self.args, self.env = args, env
-        self.port = 0
-        self.start(file_limit)
-
-    def start(self, file_limit=None):
-        def limit():
-            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
-
-        self.process = subprocess.Popen(
-            [PROGRAM, "serve", "--dir", self.dir.name, *(self.args if "--listen" in self.args else ("--listen", f"127.0.0.1:{self.port}", *self.args))],
-            stderr=subprocess.PIPE, text=True, env={**os.environ, **(self.env or {})},
-            preexec_fn=limit if file_limit else None,
-        )
-        self.log, self.metrics = [], 0
-        while True:
-            line = self.process.stderr.readline()
-            self.log.append(line)
-            if not line:
-                raise AssertionError("".join(self.log))
-            if ": metrics on " in line:
-                self.metrics = int(line.rsplit(":", 1)[1])
-            elif ", data in " in line:
-                self.port = int(line.split(" on ")[1].split(",")[0].rsplit(":", 1)[1])
-                break
-        # A full pipe would block the server.
-        self.reader = threading.Thread(target=self._read_log, args=(self.process.stderr,), daemon=True)
-        self.reader.start()
-
-    def _read_log(self, pipe):
-        for line in pipe:
-            self.log.append(line)
-
-    def client(self, **more):
-        return bs.connect(port=self.port, **more)
-
-    def stop(self, sig=signal.SIGTERM):
-        self.process.send_signal(sig)
-        self.process.wait(10)
-        self.reader.join(5)
-        self.process.stderr.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        if self.process.poll() is None:
-            self.stop()
-        self.dir.cleanup()
+from harness import PROGRAM, Server, bs, everything, follower_of, until
 
 
 def refused(code, f, *a, **k):
@@ -440,9 +382,9 @@ def test_agent_tools():
         p.stdout.close()
 
 
-def test_kill():
+def test_kill(seed=1, rounds=12):
     """Kills the server while clients write, over and over. What was acknowledged must be there, once, and no batch may be cut."""
-    rng = random.Random(1)
+    rng = random.Random(seed)
     with Server() as s:
         with s.client() as c:
             c.create_stream("a", segment_bytes=262_144)
@@ -477,7 +419,7 @@ def test_kill():
             except bs.Refused as e:
                 assert e.code == "lease lost", e
 
-        for _ in range(12):
+        for _ in range(rounds):
             stop = threading.Event()
             threads = [threading.Thread(target=write, args=(n, stop)) for n in range(4)]
             threads += [threading.Thread(target=work, args=(n, stop)) for n in range(2)]
@@ -509,34 +451,6 @@ def test_kill():
         assert all(n == 1 for n in results.values()), "a result was published twice"
         assert all(q in results for q in finished[0] | finished[1])
         assert sum(map(len, acked)) > 100 and len(results) > 50, (sum(map(len, acked)), len(results))
-
-
-def until(f, what, seconds=10):
-    """Waits for `f` to answer something true, and returns it."""
-    end = time.monotonic() + seconds
-    while True:
-        try:
-            got = f()
-        except (bs.Lost, bs.Refused, OSError):
-            got = None
-        if got:
-            return got
-        assert time.monotonic() < end, f"waited {seconds} s: {what}"
-        time.sleep(0.01)
-
-
-def follower_of(s, *args, **more):
-    return Server("--follow", f"127.0.0.1:{s.port}", *args, **more)
-
-
-def everything(c, stream="a", start=1):
-    out = []
-    while True:
-        f = c.fetch(stream, start)
-        out += f.messages
-        start = f.next
-        if start > f.last:
-            return out
 
 
 def same_files(s, t, stream="a"):
@@ -731,10 +645,10 @@ def test_different_logs():
         assert ready(u)[0] == 503
 
 
-def test_failover():
+def test_failover(seed=2, rounds=5):
     """Kills the primary under load and promotes the follower, over and over. With --replicas 1 nothing
     that was acknowledged is lost, and no result is stored twice."""
-    rng = random.Random(2)
+    rng = random.Random(seed)
     servers = [Server("--replicas", "1")]
     servers.append(follower_of(servers[0], "--replicas", "1"))
     ended = threading.Event()
@@ -785,7 +699,7 @@ def test_failover():
             c.create_consumer("a", "w", lease_ms=50)
         threads = [threading.Thread(target=write, args=(n,)) for n in range(3)] + [threading.Thread(target=keep_on, args=(work,)) for _ in range(2)]
         [t.start() for t in threads]
-        for _ in range(5):
+        for _ in range(rounds):
             time.sleep(0.2 + rng.random() * 0.4)
             old, new = servers[-2:]
             old.stop(signal.SIGKILL)
@@ -980,6 +894,29 @@ def test_verify_and_backup():
             assert "damaged" in refused("storage failure", c2.fetch, "a")
             refused("already exists", c2.create_stream, "a")
             assert c2.info()["damaged"] == ["a"] and ready(s)[0] == 503
+
+
+def test_old_data():
+    """Data from the first release opens, whatever was changed since."""
+    with Server() as s:
+        s.stop()
+        shutil.rmtree(s.dir.name)
+        shutil.copytree(os.path.join(os.path.dirname(__file__), "fixtures", "data-1"), s.dir.name)
+        for _ in range(2):  # from the index, and after a restart
+            s.start()
+            with s.client() as c:
+                found = everything(c, "agents")
+                assert [m.seq for m in found] == list(range(1, 73))
+                assert [m.payload.rstrip(b".") for m in found[:70]] == [str(i).encode() for i in range(70)]
+                assert [m.seq for m in c.history("agents", "branch").messages] == [1, 4, 72]
+                info = {x["name"]: x for x in c.info()["streams"]}
+                assert info["empty"]["retain_bytes"] == 1_000_000 and info["agents"]["segments"] == 2
+                assert info["agents"]["consumers"][0]["pending"] == 2
+            s.stop()
+        s.start()
+        with s.client() as c:
+            got = [(m.seq, m.attempt) for m in c.pull("agents", "w", max=3).messages]
+            assert got == [(2, 2), (3, 2), (4, 1)], got
 
 
 def main():

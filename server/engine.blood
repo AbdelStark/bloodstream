@@ -268,7 +268,7 @@ pub fn Engine.handle(mut e: Engine, mut c: Conn, slot: u64, b: [u8], now: Now)
 
 priv fn storage(what: str) -> Refused needs { std.sys.Stdio } {
     log(.Error, what)
-    Refused { code: .Storage, detail: what.clone() }
+    Refused { code: .Storage, detail: "see the log of the server" }
 }
 
 priv fn push_refusal(mut out: std.bytes.Bytes, corr: u32, r: Refused) {

@@ -1,0 +1,181 @@
+/// Copies of a log on another server, also with power cuts.
+namespace bloodstream.server
+
+/// Random messages, leases and settlements on `s`.
+priv fn live(mut s: Stream, mut t: std.Tape, steps: u64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    for _i in 0..steps {
+        match t.pick(5) {
+            0 => { let _ = take(mut s, t.pick(3) + 1, 5000 + t.pick(9000))? },
+            1 => { let _: Option<u64> = try s.fork("s.0", 0, "f.${s.next_seq}.${t.pick(1000)}") },
+            _ => {
+                let items: Vec<Out> = []
+                for k in 0..t.pick(4) + 1 { items.push(Out { subject: if k % 2 == 0 { "s.${t.pick(3)}" } else { "job.${t.pick(3)}" }, id: "${s.next_seq + k}", payload: "n${s.next_seq + k}" }) }
+                let _ = put(mut s, items)?
+            },
+        }
+        if t.pick(3) == 0 { s.commit()? }
+    }
+    s.commit()?
+    // Only what was flushed is copied.
+    s.flush()?
+}
+
+/// What a reader and a worker can learn from `s`.
+priv fn portrait(mut s: Stream) -> str needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let out = all(mut s, 1, ">", 400)?
+    for i in 0u64..3 { if s.head("s.$i") is .Some(_) { out.push(past(mut s, "s.$i", 0, 9999)?.0) } }
+    // A cursor moves over messages that do not match without a record, so compare what comes next.
+    let cursors: Vec<u64> = []
+    s.consumers.for_each { n, c =>
+        cursors.push(c.cursor)
+        out.push("$n")
+        let seqs = [p.seq for p in c.pending.values()]
+        seqs.sort()
+        for q in seqs { if c.pending.get_view(q) is .Some(p) { out.push(" ${p.seq} ${p.addr} ${p.lease} ${p.deadline} ${p.attempts}") } }
+        out.push("\n")
+    }
+    for q in cursors { out.push(all(mut s, q, "job.>", 400)?) }
+    out.push("${s.next_seq} ${s.first_seq()} ${s.local_end()} ${s.subjects.len()}")
+    out
+}
+
+priv fn open_copy() -> Vec<Stream> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    if !std.sys.Fs.exists("/d/c/stream.json")? { return [] }
+    [open_stream("/d/c", "s", .Always, NOW)?]
+}
+
+/// Copies from `s` until both end at the same address, in pieces of random sizes. `got` is the
+/// address up to which the copy has said that it is safe.
+priv fn catch_up(mut s: Stream, mut c: Vec<Stream>, mut t: std.Tape, mut got: u64) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    loop {
+        let b = std.bytes.Bytes.new()
+        let p = s.ship(got, t.pick(900) + 1, mut b)?
+        if b.len() == 0 { return }
+        if c.is_empty() { c.push(create_copy("/d/c", "s", s.config, "u", p, b, NOW)?) } else { c[0].take(p, b, NOW)? }
+        got = p.addr + b.len()
+    }
+}
+
+test "a copy is the same log with the same state" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for _round in 0u64..4 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let s = open_new(.{ segment_bytes: 300 })?
+            jobs(mut s, 3)?
+            let c: Vec<Stream> = []
+            let got: u64 = 0
+            for _part in 0u64..3 {
+                live(mut s, mut t, 6)?
+                catch_up(mut s, mut c, mut t, mut got)?
+                assert portrait(mut c[0])? == portrait(mut s)?
+                assert c[0].fingerprint(got)? == s.fingerprint(got)?
+                // The same again after both were opened anew.
+                for x in move std.mem.take(mut c) { x.close() }
+                c = open_copy()?
+                s = reopen(s, NOW)?
+                assert portrait(mut c[0])? == portrait(mut s)?
+            }
+            for y in move c { y.close() }
+            s.close()
+        }
+    }
+}
+
+test "a power cut never takes what a copy has confirmed" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for _round in 0u64..6 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let s = open_new(.{ segment_bytes: 300 })?
+            jobs(mut s, 3)?
+            live(mut s, mut t, 12)?
+            let c: Vec<Stream> = []
+            let got: u64 = 0
+            for _life in 0u64..3 {
+                let _ = std.sim.Disk.run(.Cut { at: t.pick(25) + 1, before: t.pick(2) == 0 })?
+                let _: Option<()> = try catch_up(mut s, mut c, mut t, mut got)
+                for x in move std.mem.take(mut c) { x.close() }
+                s.close()
+                let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1_000_000) })?
+                s = open_stream("/d/s", "s", .Always, NOW)?
+                c = open_copy()?
+                let has: u64 = if c.is_empty() { 0 } else { c[0].local_end() }
+                assert has >= got
+                got = has
+                // It is the beginning of the same log, so copying can go on.
+                if has > 0 { assert c[0].fingerprint(has)? == s.fingerprint(has)? }
+            }
+            catch_up(mut s, mut c, mut t, mut got)?
+            assert portrait(mut c[0])? == portrait(mut s)?
+            for x in move c { x.close() }
+            s.close()
+        }
+    }
+}
+
+test "a copy takes no piece that is damaged, cut or out of place" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        let _ = put(mut s, [Out { subject: "a", payload: "one" }])?
+        s.commit()?
+        let b = std.bytes.Bytes.new()
+        let p = s.ship(0, 1, mut b)?
+        let c = create_copy("/d/c", "s", s.config, "u", p, b, NOW)?
+        let end = c.local_end()
+        let _ = put(mut s, [Out { subject: "a", payload: "two" }, Out { subject: "b", payload: "three" }])?
+        s.commit()?
+        b.clear()
+        p = s.ship(end, 1, mut b)?
+        let good = b.view_of().to_vec()
+        for i in 0..good.len() {
+            let bent = good.clone()
+            bent[i] = bent[i] ^ 16
+            let r: Option<()> = try c.take(p, bent, NOW)
+            assert r is .None
+            let cut: [u8] = good[0..i]
+            if i > 0 { let q: Option<()> = try c.take(p, cut, NOW); assert q is .None }
+        }
+        let early: Option<()> = try c.take(Piece { base: 0, addr: end - 1 }, good, NOW)
+        assert early is .None
+        assert c.local_end() == end
+        c.take(p, good, NOW)?
+        assert portrait(mut c)? == portrait(mut s)?
+        c.close()
+        s.close()
+    }
+}
+
+test "a gated stream shows what was confirmed and nothing else" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        let _ = put(mut s, [Out { subject: "a", payload: "one" }])?
+        s.commit()?
+        s.gate(true)
+        assert all(mut s, 1, ">", 1000)? == ""
+        s.confirm(s.local_end() - 1)
+        assert all(mut s, 1, ">", 1000)? == ""
+        s.confirm(s.local_end())
+        assert all(mut s, 1, ">", 1000)? == "1 a one\n"
+        let first = s.local_end()
+        for p in ["two", "three"] { let _ = put(mut s, [Out { subject: "a", payload: p.clone() }])?; s.commit()? }
+        assert all(mut s, 1, ">", 1000)? == "1 a one\n"
+        assert past(mut s, "a", 0, 9)?.0 == "1 a one\n"
+        s.confirm(first)
+        assert all(mut s, 1, ">", 1000)? == "1 a one\n"
+        s.confirm(s.local_end())
+        assert past(mut s, "a", 0, 9)?.0 == "1 a one\n2 a two\n3 a three\n"
+        s.close()
+    }
+}
+
+test "token files are read, and mistakes in them are named" {
+    let digest = std.enc.hex_str_in(digest_of("secret"), .Lower)
+    let g = read_grants("[{\"name\":\"a\",\"sha256\":\"$digest\",\"role\":\"write\",\"streams\":[\"x\",\"team-*\"]}]")?
+    assert find_grant(g, digest_of("secret")) == .Some(0)
+    assert find_grant(g, digest_of("secret ")) is .None
+    assert g[0].covers("x") && g[0].covers("team-1") && !g[0].covers("xy") && !g[0].covers("tea")
+    assert g[0].role.allows(bloodstream.OP_PUBLISH) && !g[0].role.allows(bloodstream.OP_STREAM_DELETE) && !g[0].role.allows(99)
+    for wrong in ["", "[]", "{}", "[{\"name\":\"a\",\"sha256\":\"00\",\"role\":\"read\"}]", "[{\"name\":\"a\",\"sha256\":\"$digest\",\"role\":\"root\"}]", "[{\"name\":\"a\",\"sha256\":\"$digest\",\"role\":\"read\",\"steams\":[]}]"] {
+        let r = try read_grants(wrong)
+        assert r is .Err(_)
+    }
+}
