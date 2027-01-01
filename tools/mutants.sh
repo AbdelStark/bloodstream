@@ -23,6 +23,8 @@ PY
     blood test --db "$dir/.db" server -k cut -k copy --engine native --seeds 60 --shrink-probes 0 >>log 2>&1) &
 }
 
+# The unchanged code must pass, or a catch means nothing.
+mutant unchanged server/stream.blood 'if wait { sync_file(s.active)? }' 'if wait { sync_file(s.active)? }'
 mutant no-flush server/stream.blood 'if wait { sync_file(s.active)? }' ''
 mutant split-batches server/stream.blood 'if !r.more() {' 'if true {'
 mutant no-checksum server/stream.blood 'if !r.intact(b) { break }' ''
@@ -35,7 +37,9 @@ mutant take-unchecked server/copy.blood 'if !r.intact(b) { fail Damaged { what: 
 wait
 for dir in "$work"/*/; do
   name=$(basename "$dir")
-  if grep -q 'refused=0' "$dir/log" && grep -q 'fail cases' "$dir/log"; then
+  if [ "$name" = unchanged ]; then
+    if [ "$(grep -c '^ok .*failed=0.*refused=0' "$dir/log")" = 2 ]; then echo "passes   $name"; else echo "BROKEN   $name"; tail -20 "$dir/log"; bad=1; fi
+  elif grep -q 'refused=0' "$dir/log" && grep -q 'fail cases' "$dir/log"; then
     echo "caught   $name"
   else
     echo "MISSED   $name"; tail -5 "$dir/log"; bad=1
