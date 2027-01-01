@@ -247,7 +247,8 @@ pub fn Client.publish(mut c: Client, stream: str, drafts: [Draft], terms: Terms 
     c.published()?
 }
 
-/// Sends a batch without waiting for the answer, which `Client.published` returns.
+/// Queues a batch without waiting for the answer, which `Client.published` returns. Small batches
+/// are sent together: at the latest when an answer is awaited, or by `Client.flush`.
 pub fn Client.send_publish(mut c: Client, stream: str, drafts: [Draft], terms: Terms = Terms {}) needs { std.sys.Net } fails { Failure } {
     let at = c.begin(bloodstream.OP_PUBLISH)
     c.short(stream)?
@@ -277,15 +278,21 @@ pub fn Client.send_publish(mut c: Client, stream: str, drafts: [Draft], terms: T
     if c.out.len() - at - 4 > bloodstream.MAX_FRAME { c.out.truncate(at); fail unfit("batch") }
     bloodstream.end_frame(mut c.out, at)
     c.sent.push_back(c.corr)
-    c.flush()?
+    if c.out.len() >= SEND_AT { c.flush()? }
 }
 
 /// How many batches were sent and not yet answered.
 pub fn Client.unanswered(c: Client) -> u64 { c.sent.len() }
 
+/// Whether an answer has arrived already, so that `Client.published` returns at once.
+pub fn Client.is_ready(c: Client) -> bool {
+    c.early.len() > 0 || match bloodstream.frame_len(c.inbox, 0, bloodstream.MAX_FRAME * 2) { .Some(0) => false, _ => true }
+}
+
 /// The answer to the oldest batch from `Client.send_publish`.
 pub fn Client.published(mut c: Client) -> Receipt needs { std.sys.Net } fails { Failure } {
     let .Some(corr) = c.sent.pop_front() else { fail unfit("no batch was sent") }
+    c.flush()?
     let b = c.wait(corr)?
     let r = std.bytes.Reader.new(b)
     let receipt = Receipt { first: number(mut r)?, last: number(mut r)?, repeated: 0, seqs: [] }
@@ -464,7 +471,12 @@ priv fn Client.ask(mut c: Client, at: u64) -> std.bytes.Bytes needs { std.sys.Ne
     c.wait(c.corr)?
 }
 
-priv fn Client.flush(mut c: Client) needs { std.sys.Net } fails { Failure } {
+/// Queued bytes that are worth a system call.
+priv const SEND_AT: u64 = 65_536
+
+/// Sends what is queued.
+pub fn Client.flush(mut c: Client) needs { std.sys.Net } fails { Failure } {
+    if c.out.len() == 0 { return }
     let fd = std.os.from_raw(c.fd)
     let done = try std.sys.Net.send(fd, c.out)
     let _ = std.os.into_raw(move fd)

@@ -5,7 +5,7 @@ namespace bloodstream.cli
 
 priv const GUIDE: str = "bloodstream keeps messages in durable, ordered streams. Every message has a subject such as run.42.step. Use one subject for each run: `history` reads it back and `fork` continues it from any earlier message under a new subject. To share work, `claim` tasks from a queue, and end each one with `complete`, which can publish the result in the same atomic step. A claim ends at its deadline and another worker then gets the task: call `extend` during long work."
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 @std.Json(deny_unknown_fields)
 priv struct NoArgs {}
 

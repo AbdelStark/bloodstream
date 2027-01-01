@@ -55,9 +55,15 @@ priv fn load(mut conns: Vec<bloodstream.client.Client>, a: Bench, drafts: [blood
     loop {
         for c in mut conns {
             while c.unanswered() < a.pipeline && sent < batches { c.send_publish(a.stream, drafts)?; sent += 1 }
+            c.flush()?
         }
         let busy = false
-        for c in mut conns { if c.unanswered() > 0 { let _ = c.published()?; busy = true } }
+        for c in mut conns {
+            if c.unanswered() == 0 { continue }
+            busy = true
+            let _ = c.published()?
+            while c.unanswered() > 0 && c.is_ready() { let _ = c.published()? }
+        }
         if !busy { break }
     }
     rate("publish", batches * a.batch, batches * a.batch * a.size, std.sys.Clock.now() - began)
@@ -78,6 +84,10 @@ priv fn read_back(mut c: bloodstream.client.Client, a: Bench) needs { std.sys.Ne
     rate("read", n, bytes, std.sys.Clock.now() - began)
 }
 
+/// The work phase ends after this time even if messages are left.
+priv const WORK_MOST_NS: u64 = 5_000_000_000
+
+/// Pulls and finishes batches one after the other, as a single worker does.
 priv fn work_off(mut c: bloodstream.client.Client, a: Bench) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { bloodstream.client.Failure } {
     c.create_consumer(a.stream, "bench", max_inflight: 65_536)?
     let n: u64 = 0
@@ -85,7 +95,7 @@ priv fn work_off(mut c: bloodstream.client.Client, a: Bench) needs { std.sys.Net
     let began = std.sys.Clock.now()
     loop {
         let w = c.pull(a.stream, "bench", max: a.batch, max_bytes: 4_194_304)?
-        if w.messages.len() == 0 { break }
+        if w.messages.len() == 0 || std.sys.Clock.now() - began > WORK_MOST_NS { break }
         let leases: Vec<bloodstream.client.Lease> = []
         for i in 0..w.messages.len() {
             leases.push(bloodstream.client.Lease { seq: w.messages.record(i).seq, lease: w.lease })

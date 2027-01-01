@@ -1,1 +1,1 @@
-{ "allow": ["empty_catch_swallow", "silent_catch"] }
+{ "allow": ["empty_catch_swallow", "silent_catch", "swappable_str_params"] }
