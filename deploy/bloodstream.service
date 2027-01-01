@@ -1,0 +1,47 @@
+# /etc/systemd/system/bloodstream.service
+#
+#     install -m 755 bloodstream /usr/local/bin/
+#     useradd --system --user-group --no-create-home --shell /usr/sbin/nologin bloodstream
+#     install -d -m 750 -g bloodstream /etc/bloodstream
+#     bloodstream token me --role admin       # put the entry into /etc/bloodstream/tokens.json, as [ ... ]
+#     chown root:bloodstream /etc/bloodstream/tokens.json && chmod 640 /etc/bloodstream/tokens.json
+#     systemctl enable --now bloodstream
+#     systemctl reload bloodstream            # after a change of the tokens
+
+[Unit]
+Description=bloodstream event streaming
+Documentation=https://github.com/AbdelStark/bloodstream
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/bloodstream serve --dir /var/lib/bloodstream --listen 127.0.0.1:7433 --tokens /etc/bloodstream/tokens.json --metrics 127.0.0.1:7434
+ExecReload=/bin/kill -HUP $MAINPID
+Type=exec
+User=bloodstream
+Group=bloodstream
+StateDirectory=bloodstream
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=1
+LimitNOFILE=65536
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

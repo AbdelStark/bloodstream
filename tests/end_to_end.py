@@ -919,6 +919,14 @@ def test_old_data():
             assert got == [(2, 2), (3, 2), (4, 1)], got
 
 
+def test_examples():
+    top = os.path.join(os.path.dirname(__file__), "..")
+    with Server("--listen", "127.0.0.1:7433"):
+        for name in ("workers", "resume", "branches"):
+            p = subprocess.run([sys.executable, f"{top}/examples/{name}.py"], env={**os.environ, "PYTHONPATH": f"{top}/clients/python"}, capture_output=True, text=True, timeout=30)
+            assert p.returncode == 0, (name, p.stdout, p.stderr)
+
+
 def main():
     wanted = sys.argv[2:]
     tests = [(k[5:], f) for k, f in globals().items() if k.startswith("test_") and (not wanted or k[5:] in wanted)]

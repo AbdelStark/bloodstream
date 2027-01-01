@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below, with the version or commit that you used."
+title: "bloodstream: Event streaming for agents in Blood"
+abstract: "An event streaming server written in Blood. One durable log for each stream holds messages, work queues and forkable histories of agent runs."
+type: software
+authors:
+  - alias: AbdelStark
+    given-names: Abdel
+    website: "https://github.com/AbdelStark"
+repository-code: "https://github.com/AbdelStark/bloodstream"
+license:
+  - MIT
+  - Apache-2.0
+keywords:
+  - event-streaming
+  - message-queue
+  - agents
+  - replication
+  - blood-lang

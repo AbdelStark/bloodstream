@@ -8,8 +8,13 @@ runs:
       shell: bash
       run: |
         version=$(sed -nE 's/^ *toolchain: "([^"]+)"$/\1/p' workspace.blood)
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) target=linux-x86_64 ;;
+          macOS-ARM64) target=macos-arm64 ;;
+          *) echo "no toolchain digest for $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
         echo "version=$version" >> "$GITHUB_OUTPUT"
-        echo "archive=blood-$version-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
+        echo "archive=blood-$version-$target.tar.gz" >> "$GITHUB_OUTPUT"
         echo "$HOME/.blood-pinned" >> "$GITHUB_PATH"
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -25,7 +30,7 @@ runs:
         if [ ! -x ~/.blood-pinned/blood ]; then
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 2 "https://github.com/anomalyco/blood/releases/download/v$VERSION/$ARCHIVE"
-          grep -F "  $ARCHIVE" "$GITHUB_WORKSPACE/.github/actions/setup-blood/SHA256SUMS" | sha256sum --check --strict
+          grep -F "  $ARCHIVE" "$GITHUB_WORKSPACE/.github/actions/setup-blood/SHA256SUMS" | shasum -a 256 --check --strict
           mkdir -p ~/.blood-pinned
           tar -xzf "$ARCHIVE" -C ~/.blood-pinned
           cd "$GITHUB_WORKSPACE"

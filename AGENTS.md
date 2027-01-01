@@ -4,18 +4,20 @@ For coding agents, and for people in a hurry.
 
 ## What this is
 
-Event streaming for agents in Blood: a server with one durable log per stream, a client, a command line tool and an MCP server. It is a pre-alpha MVP for one machine.
+Event streaming for agents in Blood: a server with one durable log per stream, a client, a command line tool and an MCP server. It is version 0.1, with replication and manual failover, and has no users in production yet.
 
 ## Layout
 
 | | |
 |---|---|
 | `core/` | record format, subjects, wire protocol, state of the work queues. `caps: []` |
-| `server/` | the log on disk, the engine, the event loop |
+| `server/` | the log on disk (`stream`, `segment`), copies of it (`copy`), replication (`follow`), requests (`engine`), sockets (`serve`) |
 | `client/` | the blocking client |
 | `cli/` | commands, `bench`, `mcp` |
 | `clients/python/` | the Python client. It shares no code with the server on purpose: it checks the protocol |
-| `tests/end_to_end.py` | tests against a real server process |
+| `clients/typescript/` | the TypeScript client, with tests of its own |
+| `tests/` | `end_to_end.py`, `fuzz.py`, `soak.py` and `tls.py` against a real server process |
+| `deploy/` | systemd, container, HAProxy |
 
 ## Commands
 
@@ -28,7 +30,9 @@ blood lint
 blood test
 blood build --release bloodstream.cli.main -o bloodstream
 python3 tests/end_to_end.py ./bloodstream            # add names to run only these
-tools/mutants.sh                                     # after a change to server/stream.blood
+python3 tests/fuzz.py ./bloodstream 20                # after a change to parsing
+blood test server --engine native --seeds 300         # crash tests with more cases, after a change to the log
+tools/mutants.sh                                     # after a change to server/stream.blood or server/copy.blood
 ```
 
 ## Hard rules
@@ -36,7 +40,7 @@ tools/mutants.sh                                     # after a change to server/
 1. No answer leaves before the commit it speaks of. After a failed commit the connection is closed, never answered.
 2. Everything that must survive goes through the log. Recovery and the running server apply the same function to the same records.
 3. Bytes from the network and from the disk are untrusted. A bad request is an error value, never a trap and never an endless loop.
-4. A change of the record format or the protocol changes `docs/protocol.md` and the Python client in the same pull request.
+4. A change of the record format or the protocol changes `docs/protocol.md` and the Python and TypeScript clients in the same pull request.
 5. A bug in durability gets a test that fails without the fix. Never skip a test to get a green run.
 6. No unsafe code and no foreign bindings. `core/` keeps `caps: []`.
 7. No speed is claimed without the command, the machine and the settings.
