@@ -1,0 +1,107 @@
+/// Looks for damage in the files of a server. Changes nothing, and works while the server runs.
+namespace bloodstream.server
+
+/// What the check of one stream found.
+@derive(std.Json)
+pub struct Checkup {
+    pub stream: str
+    pub segments: u64
+    pub bytes: u64
+    pub messages: u64
+    pub first_seq: u64
+    pub last_seq: u64
+    /// Bytes after the last whole commit: the server is writing, or it was killed. It drops them
+    /// when it starts.
+    pub unfinished: u64
+    /// What is wrong, with the file and the position. Empty if all is well.
+    pub problems: Vec<str>
+}
+
+/// Reads every stream below `dir` in full: lengths, checksums, numbers and the links between segments.
+pub fn verify(dir: str) -> Vec<Checkup> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Checkup> = []
+    let names = [d.name.clone() for d in std.sys.Fs.list("$dir/streams")?]
+    names.sort()
+    for n in names {
+        if bloodstream.is_name(n) && std.sys.Fs.exists("$dir/streams/$n/stream.json")? { out.push(verify_stream("$dir/streams/$n", n)?) }
+    }
+    out
+}
+
+priv fn verify_stream(dir: str, name: str) -> Checkup needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = Checkup { stream: name.clone(), segments: 0, bytes: 0, messages: 0, first_seq: 0, last_seq: 0, unfinished: 0, problems: [] }
+    let _ = read_config(dir) catch {
+        Damaged { what } => { c.problems.push(what); (bloodstream.StreamConfig {}, "") },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+    let bases: Vec<u64> = []
+    for e in std.sys.Fs.list(dir)? {
+        if !e.name.ends_with(".seg") { continue }
+        let digits: view str = e.name[0..e.name.len() - 4]
+        let base: Option<u64> = try std.num.parse_u64(digits)
+        if base is .Some(n) && e.name.len() == 24 { bases.push(n) } else { c.problems.push("$dir/${e.name}: not a segment name") }
+    }
+    bases.sort()
+    if bases.is_empty() { c.problems.push("$dir: no segments") }
+    let next: u64 = 0
+    for i in 0..bases.len() {
+        let end: u64 = if i + 1 < bases.len() { bases[i + 1] } else { 0 }
+        next = verify_segment(mut c, dir, bases[i], end, next)?
+    }
+    c
+}
+
+/// Checks one segment and answers the number that the next one must start with, 0 if unknown.
+priv fn verify_segment(mut c: Checkup, dir: str, base: u64, end: u64, expected: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = segment_path(dir, base, "seg")
+    let fd = open_file(path, .Read)?
+    defer close_file(fd)
+    let b = std.bytes.Bytes.new()
+    let _ = read_file(fd, 0, SEGMENT_HEADER, mut b)?
+    let .Some((first, _)) = read_segment_header(b, base) else { c.problems.push("$path: damaged header"); return 0 }
+    if expected != 0 && first != expected { c.problems.push("$path: starts at message $first, expected $expected") }
+    if c.segments == 0 { c.first_seq = first; c.last_seq = first.saturating_sub(1) }
+    c.segments += 1
+    let seq = first
+    // Position in the file of `b[0]`, and of the end of the last whole batch.
+    let pos = SEGMENT_HEADER
+    let good = pos
+    b.clear()
+    let wrong = ""
+    loop {
+        let got = read_file(fd, pos + b.len(), CHUNK, mut b)?
+        let at: u64 = 0
+        loop {
+            match bloodstream.parse(b, at) {
+                .Whole(r) => {
+                    if !r.intact(b) { wrong = "wrong checksum"; break }
+                    if r.kind == bloodstream.KIND_MESSAGE {
+                        if r.seq != seq { wrong = "message ${r.seq}, expected $seq"; break }
+                        seq += 1
+                        c.messages += 1
+                    }
+                    at += r.len
+                    if !r.more() { good = pos + at }
+                },
+                .Short { .. } => break,
+                .Bad => { wrong = "not a record"; break },
+            }
+        }
+        pos += at
+        b.consume(at)
+        if !wrong.is_empty() || got == 0 { break }
+    }
+    c.last_seq = seq - 1
+    let size = pos + b.len()
+    let whole = file_size(fd)?
+    c.bytes += good
+    if end == 0 {
+        // The end of the last segment may be half written. What is not at the end is damage.
+        if whole > good { c.unfinished = whole - good }
+        if !wrong.is_empty() && whole > size { c.problems.push("$path: $wrong at byte $pos") }
+        return seq
+    }
+    if !wrong.is_empty() { c.problems.push("$path: $wrong at byte $pos"); return 0 }
+    if good != whole || base + good != end { c.problems.push("$path: ends at address ${base + good}, and the next segment begins at $end"); return 0 }
+    seq
+}

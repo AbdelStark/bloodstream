@@ -42,6 +42,22 @@ A finished segment was flushed before the next one appeared, so damage there is 
 
 Each finished segment has a small index file. It is a cache: if it is missing or wrong, the segment is read instead.
 
+If a finished segment is damaged, this one stream is out of service and the others are not. Its name stays taken, so that nobody puts a new stream in its place by accident.
+
+## Replication
+
+A follower asks for the bytes of a log from an address on, checks them, writes them, flushes them and applies them with the same function that the primary uses after a restart. Then it asks for more. Its question is its acknowledgement, so there is no second message that could say something else.
+
+A commit on a server with `--replicas n` goes through two gates. The first is the disk of the primary. The second opens when the `n`-th largest address among the followers that were heard in the last 10 seconds has passed the end of the commit. Until then readers do not see it, and the answers that speak of it stay in the send buffer, with everything behind them. Requests from other clients go on.
+
+After a restart such a primary does not know what its followers have. It shows nothing until they have said so.
+
+The primary sends only what it has flushed. Otherwise a power cut could leave a follower with more than its primary.
+
+**Who is the primary** is decided outside. The servers guard against mistakes instead: every promotion starts a lineage, a random number, and remembers the ones before it. A follower copies only within its lineage or from one that continues it, and every question carries a checksum of the last bytes before the address. Records have a time and a checksum, so logs that took different ways do not agree there. A primary is never turned into a follower with its old data, because its log can have an end that was never confirmed.
+
+Consensus, with automatic elections, would remove the person from this. It needs a majority of three servers and a protocol that is hard to get right, and it is the next large step. See the [roadmap](../ROADMAP.md).
+
 ## What `--sync` means
 
 | | The answer comes after | A crash of the server loses | A power cut loses |
@@ -54,4 +70,4 @@ Flush means `fdatasync` on Linux. It is as good as the disk's promise.
 
 ## Left out
 
-Replication and clustering, TLS, accounts and permissions per stream, partitions, compaction by key, queries over payloads, a browser interface. Replication is the one that matters most. The log is made for it: a follower would copy bytes from an address on.
+Automatic failover, TLS in the server, partitions, compaction by key, queries over payloads, a browser interface.

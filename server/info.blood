@@ -13,6 +13,15 @@ priv struct ConsumerInfo {
 }
 
 @derive(std.Json)
+priv struct FollowerInfo {
+    id: str
+    /// Bytes of the log that it does not have yet.
+    behind: u64
+    /// Milliseconds since it last asked.
+    heard_ms: u64
+}
+
+@derive(std.Json)
 priv struct StreamInfo {
     name: str
     first_seq: u64
@@ -25,24 +34,31 @@ priv struct StreamInfo {
     segment_bytes: u64
     dedupe_ms: u64
     failed: bool
+    followers: Vec<FollowerInfo>
     consumers: Vec<ConsumerInfo>
 }
 
 @derive(std.Json)
 priv struct ServerInfo {
     version: str
+    role: str
+    lineage: str
+    replicas: u64
     sync: str
     published: u64
     delivered: u64
+    /// Streams that are out of service because their files are damaged.
+    damaged: Vec<str>
     streams: Vec<StreamInfo>
 }
 
 /// The server and all streams, or only the stream called `name` if it is not empty.
-priv fn info(e: Engine, name: str) -> str fails { Refused } {
+priv fn info(e: Engine, name: str, grant: Option<u64>, mono: u64) -> str fails { Refused } {
     let streams: Vec<StreamInfo> = []
     for t in e.topics {
         let s = t.stream
         if name != "" && s.name != name { continue }
+        if grant is .Some(g) { if !e.grants[g].covers(s.name) { continue } }
         let consumers: Vec<ConsumerInfo> = []
         s.consumers.for_each { n, c =>
             consumers.push(ConsumerInfo {
@@ -55,10 +71,14 @@ priv fn info(e: Engine, name: str) -> str fails { Refused } {
             name: s.name.clone(), first_seq: s.first_seq(), last_seq: s.next_seq - 1, subjects: s.subjects.len(),
             bytes: s.bytes(), segments: s.segments.len(), retain_bytes: s.config.retain_bytes, retain_ms: s.config.retain_ms,
             segment_bytes: s.config.segment_bytes, dedupe_ms: s.config.dedupe_ms, failed: s.failed, consumers,
+            followers: [FollowerInfo { id: a.id.clone(), behind: s.local_end().saturating_sub(a.addr), heard_ms: mono.saturating_sub(a.heard) } for a in t.acks],
         })
     }
     if name != "" && streams.len() == 0 { fail refuse(.NotFound, "stream") }
     streams.sort_by { a, b => a.name.cmp(b.name) }
     let sync = match e.sync { .Always => "always", .Interval => "interval", .Never => "never" }
-    std.json.encode(ServerInfo { version: VERSION, sync, published: e.published, delivered: e.delivered, streams })
+    std.json.encode(ServerInfo {
+        version: VERSION, role: if e.source is .Some(_) { "follower" } else { "primary" }, lineage: e.lineage.id.clone(),
+        replicas: e.replicas, sync, published: e.stats.published, delivered: e.stats.delivered, damaged: e.damaged.clone(), streams,
+    })
 }

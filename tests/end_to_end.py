@@ -3,10 +3,11 @@
     python3 tests/end_to_end.py path/to/bloodstream [test name ...]
 """
 
+import hashlib
 import json
 import os
 import random
-import resource
+import shutil
 import signal
 import socket
 import struct
@@ -16,49 +17,10 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "clients", "python"))
-import bloodstream as bs  # noqa: E402
-
-PROGRAM = sys.argv[1]
-
-
-class Server:
-    def __init__(self, *args, env=None, file_limit=None):
-        self.dir = tempfile.TemporaryDirectory(prefix="bloodstream-")
-        self.args, self.env = args, env
-        self.start(file_limit)
-
-    def start(self, file_limit=None):
-        def limit():
-            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
-
-        self.process = subprocess.Popen(
-            [PROGRAM, "serve", "--dir", self.dir.name, *(self.args if "--listen" in self.args else ("--listen", "127.0.0.1:0", *self.args))],
-            stderr=subprocess.PIPE, text=True, env={**os.environ, **(self.env or {})},
-            preexec_fn=limit if file_limit else None,
-        )
-        self.hello = self.process.stderr.readline()
-        if " on " not in self.hello:
-            raise AssertionError(self.hello)
-        self.port = int(self.hello.split(" on ")[1].split(",")[0].rsplit(":", 1)[1])
-
-    def client(self, **more):
-        return bs.connect(port=self.port, **more)
-
-    def stop(self, sig=signal.SIGTERM):
-        self.process.send_signal(sig)
-        self.process.wait(10)
-        self.process.stderr.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        if self.process.poll() is None:
-            self.stop()
-        self.dir.cleanup()
+from harness import PROGRAM, Server, bs, everything, follower_of, until
 
 
 def refused(code, f, *a, **k):
@@ -287,7 +249,7 @@ def test_slow_reader():
         for _ in range(20):
             c.publish("a", "t", b"x")
         assert time.monotonic() - began < 1
-        memory = int(next(x for x in open(f"/proc/{s.process.pid}/status") if x.startswith("VmRSS")).split()[1])
+        memory = s.memory()
         assert memory < 300_000, f"{memory} KiB"
         # It still gets every answer once it reads.
         got = raw.makefile("rb")
@@ -420,9 +382,9 @@ def test_agent_tools():
         p.stdout.close()
 
 
-def test_kill():
+def test_kill(seed=1, rounds=12):
     """Kills the server while clients write, over and over. What was acknowledged must be there, once, and no batch may be cut."""
-    rng = random.Random(1)
+    rng = random.Random(seed)
     with Server() as s:
         with s.client() as c:
             c.create_stream("a", segment_bytes=262_144)
@@ -457,7 +419,7 @@ def test_kill():
             except bs.Refused as e:
                 assert e.code == "lease lost", e
 
-        for _ in range(12):
+        for _ in range(rounds):
             stop = threading.Event()
             threads = [threading.Thread(target=write, args=(n, stop)) for n in range(4)]
             threads += [threading.Thread(target=work, args=(n, stop)) for n in range(2)]
@@ -489,6 +451,480 @@ def test_kill():
         assert all(n == 1 for n in results.values()), "a result was published twice"
         assert all(q in results for q in finished[0] | finished[1])
         assert sum(map(len, acked)) > 100 and len(results) > 50, (sum(map(len, acked)), len(results))
+
+
+def same_files(s, t, stream="a"):
+    """The logs of two servers, compared byte by byte."""
+    def read(x):
+        d = f"{x.dir.name}/streams/{stream}"
+        return {n: open(f"{d}/{n}", "rb").read() for n in os.listdir(d) if n.endswith(".seg")}
+    return read(s) == read(t)
+
+
+def test_follower():
+    with Server() as s, s.client() as c:
+        c.create_stream("a", segment_bytes=65_536)
+        c.create_consumer("a", "w")
+        for i in range(300):
+            c.publish("a", f"run.{i % 7}", b"x" * 1000, id=str(i))
+        with follower_of(s) as t:
+            d = until(t.client, "follower")
+            assert d.follower and not c.follower
+            until(lambda: len(everything(d)) == 300, "copy of the past")
+            # A waiting reader of the follower hears of new messages.
+            got = []
+            reader = threading.Thread(target=lambda: got.extend(d.fetch("a", 301, wait_ms=5000).messages))
+            reader.start()
+            c.publish("a", "run.1", b"live")
+            reader.join()
+            assert [m.payload for m in got] == [b"live"]
+            work = c.pull("a", "w", max=3)
+            c.done("a", "w", work.messages[0])
+            until(lambda: same_files(s, t), "the same files")
+            assert d.info("a")["streams"][0]["consumers"][0]["pending"] == 2
+            assert [m.seq for m in d.history("a", "run.1").messages] == [m.seq for m in c.history("a", "run.1").messages]
+            for call in (lambda: d.publish("a", "x"), lambda: d.create_stream("b"), lambda: d.pull("a", "w"), lambda: d.delete_stream("a")):
+                refused("follower", call)
+            # New streams follow too, and each side can be restarted.
+            c.create_stream("b")
+            c.publish("b", "x", b"1")
+            until(lambda: len(everything(d, "b")) == 1, "new stream")
+            t.stop(signal.SIGKILL)
+            c.publish("a", "run.1", b"while it was away")
+            t.start()
+            d = t.client()
+            until(lambda: len(everything(d)) == 302, "catching up")
+            s.stop(signal.SIGKILL)
+            s.start()
+            with s.client() as c2:
+                c2.publish("a", "run.1", b"after the restart")
+                until(lambda: len(everything(d)) == 303, "reconnect")
+                # Deleted streams go, but the files stay for a while.
+                c2.delete_stream("b")
+                until(lambda: len(d.info()["streams"]) == 1, "deletion")
+                assert any(n.endswith("-b") for n in os.listdir(f"{t.dir.name}/removed"))
+                # The same name again is another stream.
+                c2.create_stream("b")
+                c2.publish("b", "x", b"2")
+                until(lambda: [m.payload for m in everything(d, "b")] == [b"2"], "stream with a used name")
+            until(lambda: same_files(s, t), "the same files")
+            d.close()
+
+
+def test_follower_heals():
+    """A follower whose files are damaged gets the stream again."""
+    with Server() as s, s.client() as c, follower_of(s) as t:
+        c.create_stream("a", segment_bytes=65_536)
+        for _ in range(200):
+            c.publish("a", "x", b"y" * 1000)
+        until(lambda: same_files(s, t), "copy")
+        t.stop()
+        with open(f"{t.dir.name}/streams/a/{'0' * 20}.seg", "r+b") as f:
+            f.seek(5000)
+            f.write(b"\0")
+        t.start()
+        until(lambda: same_files(s, t), "a new copy")
+        assert len(everything(t.client())) == 200
+
+
+def test_follower_behind_retention():
+    with Server() as s, s.client() as c:
+        c.create_stream("a", segment_bytes=65_536, retain_bytes=200_000)
+        c.publish("a", "x", b"first")
+        with follower_of(s) as t:
+            until(lambda: len(everything(t.client())) == 1, "copy")
+            t.stop()
+            for _ in range(100):
+                c.publish("a", "x", bytes(10_000))
+            until(lambda: c.fetch("a").first > 1, "retention")
+            t.start()
+            until(lambda: everything(t.client())[-1].seq == 101, "a new copy")
+            until(lambda: any("fell behind" in x for x in t.log), "a warning")
+            first = t.client().fetch("a").first
+            assert first > 1
+
+
+def test_replicas():
+    """With --replicas 1 nothing is confirmed or shown before the follower has it."""
+    with Server("--replicas", "1", "--metrics", "127.0.0.1:0") as s:
+        c = s.client(timeout=0.5)
+        try:
+            c.create_stream("a")
+            raise AssertionError("confirmed without a follower")
+        except bs.Lost:
+            pass
+        with s.client() as c:
+            # It exists here, but no reader is told so.
+            assert c.fetch("a").messages == []
+            code, why = ready(s)
+            assert code == 503 and "waits for followers" in why
+            with follower_of(s) as t:
+                until(lambda: ready(s)[0] == 200, "ready")
+                assert c.publish("a", "x", b"1") == 1
+                assert [m.payload for m in everything(t.client())] == [b"1"]
+                c.create_consumer("a", "w")
+                assert len(c.pull("a", "w").messages) == 1
+                assert t.client().info("a")["streams"][0]["consumers"][0]["pending"] == 1
+                t.stop()
+                impatient = s.client(timeout=0.5)
+                try:
+                    impatient.publish("a", "x", b"2", id="2")
+                    raise AssertionError("confirmed without a follower")
+                except bs.Lost:
+                    pass
+                assert [m.payload for m in everything(c)] == [b"1"], "a reader saw a message that could still be lost"
+                assert [m.seq for m in c.history("a", "x").messages] == [1]
+                # After a restart nobody knows what the followers have.
+                s.stop(signal.SIGKILL)
+                s.start()
+                with s.client() as c2:
+                    assert c2.fetch("a").messages == []
+                    # A reader that goes on where it was is not turned away.
+                    assert c2.fetch("a", 2, wait_ms=50).messages == []
+                    t.start()
+                    assert [m.payload for m in c2.fetch("a", 2, wait_ms=5000).messages] == [b"2"]
+                    assert c2.publish("a", "x", b"2", id="2") == 2
+
+
+def test_lineage():
+    """Servers refuse to mix histories."""
+    with Server() as s, follower_of(s) as t, follower_of(s) as u:
+        with s.client() as c:
+            c.create_stream("a")
+            c.publish("a", "x", b"1")
+            refused("bad request", c.promote)
+            for x in (t, u):
+                until(lambda: len(everything(x.client())) == 1, "copies")
+            u.stop()
+            # The follower loses the connection, and the primary goes on alone for a bit.
+            t.stop()
+            c.publish("a", "x", b"lost with the primary")
+        s.stop()
+        t.args = ()
+        t.start()
+        with t.client() as d:
+            assert not d.follower
+            d.publish("a", "x", b"2")
+            # The other follower can go on with the new primary.
+            u.args = ("--follow", f"127.0.0.1:{t.port}")
+            u.start()
+            until(lambda: [m.payload for m in everything(u.client())] == [b"1", b"2"], "the other follower")
+        # The old primary has a message that nobody else has. It must not become a follower with it,
+        # and the others must not follow it.
+        old = subprocess.run([PROGRAM, "serve", "--dir", s.dir.name, "--listen", "127.0.0.1:0", "--follow", f"127.0.0.1:{t.port}"], capture_output=True, text=True, timeout=10)
+        assert old.returncode == 1 and "belongs to a primary" in old.stderr, old.stderr
+        s.start()
+        u.stop()
+        u.args = ("--follow", f"127.0.0.1:{s.port}")
+        u.start()
+        until(lambda: any("another lineage" in x for x in u.log), "a refusal")
+        assert [m.payload for m in everything(u.client())] == [b"1", b"2"]
+
+
+def test_different_logs():
+    """A follower that has more than the new primary notices it, and keeps what it has."""
+    with Server() as s, follower_of(s) as t, follower_of(s) as u:
+        with s.client() as c:
+            c.create_stream("a")
+            c.publish("a", "x", b"1")
+            until(lambda: len(everything(t.client())) == 1, "copies")
+            t.stop()
+            c.publish("a", "x", b"2")
+            until(lambda: len(everything(u.client())) == 2, "copies")
+        u.stop()
+        s.stop()
+        t.start()
+        with t.client() as d:
+            d.promote()
+            d.publish("a", "x", b"two")
+            d.publish("a", "x", b"three")
+        u.args = ("--follow", f"127.0.0.1:{t.port}", "--metrics", "127.0.0.1:0")
+        u.start()
+        until(lambda: any("differs" in x for x in u.log), "an error")
+        assert [m.payload for m in everything(u.client())] == [b"1", b"2"]
+        assert ready(u)[0] == 503
+
+
+def test_failover(seed=2, rounds=5):
+    """Kills the primary under load and promotes the follower, over and over. With --replicas 1 nothing
+    that was acknowledged is lost, and no result is stored twice."""
+    rng = random.Random(seed)
+    servers = [Server("--replicas", "1")]
+    servers.append(follower_of(servers[0], "--replicas", "1"))
+    ended = threading.Event()
+    acked, finished, trouble = [set() for _ in range(3)], set(), []
+
+    def dial():
+        return bs.connect([f"127.0.0.1:{s.port}" for s in servers[-2:]], timeout=2)
+
+    def keep_on(step):
+        c = None
+        while not ended.is_set():
+            try:
+                c = c or dial()
+                step(c)
+            except (bs.Lost, OSError):
+                c = None
+            except bs.Refused as e:
+                if e.code not in ("follower", "not found", "lease lost"):
+                    trouble.append(e)
+                    return
+                c = c if e.code == "lease lost" else None
+                time.sleep(0.01)
+            except Exception as e:
+                trouble.append(e)
+                return
+
+    def write(n):
+        state = [0]
+
+        def step(c):
+            i = state[0]
+            c.publish_batch("a", [bs.Draft(f"w.{n}", f"{n}/{i}/{k}".encode(), f"{n}-{i}-{k}") for k in range(3)])
+            acked[n].add(i)
+            state[0] += 1
+        keep_on(step)
+
+    def work(c):
+        for m in c.pull("a", "w", max=20, wait_ms=20).messages:
+            if m.subject.startswith("w."):
+                c.publish("a", "result", str(m.seq), consumer="w", done=[m])
+                finished.add(m.seq)
+            else:
+                c.done("a", "w", m)
+
+    try:
+        with servers[0].client() as c:
+            c.create_stream("a", segment_bytes=262_144)
+            c.create_consumer("a", "w", lease_ms=50)
+        threads = [threading.Thread(target=write, args=(n,)) for n in range(3)] + [threading.Thread(target=keep_on, args=(work,)) for _ in range(2)]
+        [t.start() for t in threads]
+        for _ in range(rounds):
+            time.sleep(0.2 + rng.random() * 0.4)
+            old, new = servers[-2:]
+            old.stop(signal.SIGKILL)
+            with new.client() as c:
+                c.promote()
+            servers.append(follower_of(new, "--replicas", "1"))
+            old.dir.cleanup()
+            count = sum(map(len, acked))
+            until(lambda: sum(map(len, acked)) > count, "writers go on")
+        ended.set()
+        [t.join() for t in threads]
+        assert not trouble, trouble
+        with dial() as c:
+            messages = everything(c)
+        assert [m.seq for m in messages] == list(range(1, len(messages) + 1))
+        results = [int(m.payload) for m in messages if m.subject == "result"]
+        assert len(results) == len(set(results)), "a result was stored twice"
+        assert finished <= set(results), "a finished result is lost"
+        stored = [m.payload for m in messages if m.subject != "result"]
+        assert len(stored) == len(set(stored)), "a message was stored twice"
+        for n in range(3):
+            assert {f"{n}/{i}/{k}".encode() for i in acked[n] for k in range(3)} <= set(stored), f"writer {n} lost acknowledged batches"
+        assert sum(map(len, acked)) > 100 and len(results) > 50, (sum(map(len, acked)), len(results))
+    finally:
+        ended.set()
+        for s in servers:
+            s.__exit__()
+
+
+def ready(s):
+    return http(s, "/readyz")
+
+
+def http(s, path):
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{s.metrics}{path}", timeout=5) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def test_metrics():
+    with Server("--metrics", "127.0.0.1:0") as s, s.client() as c:
+        c.create_stream("a")
+        c.create_consumer("a", "w")
+        c.publish("a", "x", b"1")
+        c.pull("a", "w")
+        refused("not found", c.publish, "b", "x")
+        assert http(s, "/healthz") == (200, "ok\n") and ready(s) == (200, "ready\n")
+        assert http(s, "/other")[0] == 404
+        code, text = http(s, "/metrics")
+        values = dict(line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))
+        for name, value in {
+            "messages_published_total": 1, "messages_delivered_total": 1, "requests_refused_total": 1, "connections": 2,
+            'stream_last_seq{stream="a"}': 1, 'consumer_pending{stream="a",consumer="w"}': 1, 'consumer_waiting{stream="a",consumer="w"}': 0,
+        }.items():
+            assert float(values["bloodstream_" + name]) == value, (name, text)
+        # A client that never finishes its request holds up nobody.
+        with socket.create_connection(("127.0.0.1", s.metrics)) as slow:
+            slow.sendall(b"GET /metrics HTTP/1.1\r\n")
+            assert http(s, "/healthz")[0] == 200
+            slow.sendall(b"Host: x\r\n\r\n")
+            assert slow.recv(100).startswith(b"HTTP/1.1 200 OK")
+
+
+def token_file(path, **grants):
+    def entry(name, grant):
+        role, *streams = grant.split()
+        return {"name": name, "sha256": hashlib.sha256(name.encode()).hexdigest(), "role": role, "streams": streams}
+    with open(path, "w") as f:
+        json.dump([entry(*g) for g in grants.items()], f)
+
+
+def test_permissions():
+    with tempfile.TemporaryDirectory() as d:
+        tokens = f"{d}/tokens.json"
+        token_file(tokens, root="admin", reader="read a", writer="write team-* a", copier="replica")
+        with Server("--tokens", tokens) as s:
+            refused("unauthorized", s.client)
+            refused("unauthorized", s.client, token="nobody")
+            root, reader, writer, copier = (s.client(token=t) for t in ("root", "reader", "writer", "copier"))
+            for name in ("a", "b", "team-1"):
+                root.create_stream(name)
+            writer.publish("a", "x", b"1")
+            writer.publish("team-1", "x")
+            refused("forbidden", writer.publish, "b", "x")
+            refused("forbidden", writer.create_stream, "team-2")
+            refused("forbidden", writer.promote)
+            assert len(reader.fetch("a").messages) == 1
+            refused("forbidden", reader.fetch, "b")
+            refused("forbidden", reader.publish, "a", "x")
+            refused("forbidden", reader.pull, "a", "w")
+            assert [x["name"] for x in reader.info()["streams"]] == ["a"]
+            refused("forbidden", copier.publish, "a", "x")
+            # A follower needs a token, and replica is enough for it.
+            with follower_of(s, env={"BLOODSTREAM_FOLLOW_TOKEN": "copier"}) as t:
+                until(lambda: len(everything(t.client())) == 1, "copy")
+            with follower_of(s, env={"BLOODSTREAM_FOLLOW_TOKEN": "writer"}) as t:
+                until(lambda: any("forbidden" in x for x in t.log), "refusal")
+            # A new file counts for the clients that are there already.
+            token_file(tokens, root="admin", writer="read a")
+            s.process.send_signal(signal.SIGHUP)
+            until(lambda: any("2 tokens" in x for x in s.log), "reload")
+            refused("forbidden", writer.publish, "a", "x")
+            assert len(writer.fetch("a").messages) == 1
+            try:
+                reader.fetch("a")
+                raise AssertionError("a token that is gone still works")
+            except bs.Lost:
+                pass
+            # A broken file changes nothing.
+            with open(tokens, "w") as f:
+                f.write("[]")
+            s.process.send_signal(signal.SIGHUP)
+            until(lambda: any("stay as they were" in x for x in s.log), "complaint")
+            root.publish("a", "x")
+            # The command makes tokens that work.
+            p = subprocess.run([PROGRAM, "token", "new", "--role", "read", "--stream", "a"], capture_output=True, text=True, check=True)
+            with open(tokens, "w") as f:
+                f.write("[" + p.stderr.strip().splitlines()[-1] + "]")
+            s.process.send_signal(signal.SIGHUP)
+            until(lambda: any("1 tokens" in x for x in s.log), "reload")
+            with s.client(token=p.stdout.strip()) as c:
+                assert len(c.fetch("a").messages) == 2
+
+
+def test_limits():
+    with Server("--max-connections", "3", "--max-streams", "2", "--max-bytes", "50000") as s:
+        a, b, c = s.client(), s.client(), s.client()
+        try:
+            s.client()
+            raise AssertionError("a fourth client")
+        except bs.Lost:
+            pass
+        c.close()
+        c = until(s.client, "a free place")
+        a.create_stream("a")
+        a.create_stream("b")
+        refused("full", a.create_stream, "c")
+        a.publish("a", "x", bytes(60_000))
+        refused("full", b.publish, "b", "x")
+        assert len(b.fetch("a").messages) == 1
+        a.delete_stream("a")
+        b.publish("b", "x")
+
+
+def run(*args, code=0, env=None):
+    p = subprocess.run([PROGRAM, *args], capture_output=True, text=True, timeout=30, env={**os.environ, **(env or {})})
+    assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+
+def test_verify_and_backup():
+    with Server() as s, s.client() as c, tempfile.TemporaryDirectory() as d:
+        c.create_stream("a", segment_bytes=65_536)
+        c.create_stream("b")
+        c.create_consumer("a", "w")
+        for i in range(200):
+            c.publish("a", "x", b"y" * 1000)
+        found = [json.loads(x) for x in run("verify", "--dir", s.dir.name).stdout.splitlines()]
+        assert [(x["stream"], x["messages"], x["last_seq"], x["problems"]) for x in found] == [("a", 200, 200, []), ("b", 0, 0, [])]
+        where = ("--server", f"127.0.0.1:{s.port}")
+        run("backup", f"{d}/copy", *where)
+        c.publish("a", "x", b"later")
+        # Again into the same directory brings only what is new.
+        run("backup", f"{d}/copy", *where)
+        s.stop()
+        assert "does not answer" in run("backup", f"{d}/other", *where, code=1).stderr
+        # A server on the copy is the restored server.
+        with Server() as t:
+            t.stop()
+            shutil.rmtree(t.dir.name)
+            shutil.copytree(f"{d}/copy", t.dir.name)
+            t.start()
+            e = t.client()
+            assert len(everything(e)) == 201 and not e.follower
+            e.publish("a", "x", b"goes on")
+            assert len(e.pull("a", "w", max=5).messages) == 5
+        # One flipped bit in an old segment is found, and named.
+        path = f"{s.dir.name}/streams/a/{'0' * 20}.seg"
+        with open(path, "r+b") as f:
+            f.seek(5000)
+            old = f.read(1)
+            f.seek(5000)
+            f.write(bytes([old[0] ^ 4]))
+        assert "wrong checksum" in run("verify", "--dir", s.dir.name, code=1).stdout
+        # It costs this stream, not the server.
+        s.args = ("--metrics", "127.0.0.1:0")
+        s.start()
+        with s.client() as c2:
+            c2.publish("b", "x")
+            assert "damaged" in refused("storage failure", c2.fetch, "a")
+            refused("already exists", c2.create_stream, "a")
+            assert c2.info()["damaged"] == ["a"] and ready(s)[0] == 503
+
+
+def test_old_data():
+    """Data from the first release opens, whatever was changed since."""
+    with Server() as s:
+        s.stop()
+        shutil.rmtree(s.dir.name)
+        shutil.copytree(os.path.join(os.path.dirname(__file__), "fixtures", "data-1"), s.dir.name)
+        for _ in range(2):  # from the index, and after a restart
+            s.start()
+            with s.client() as c:
+                found = everything(c, "agents")
+                assert [m.seq for m in found] == list(range(1, 73))
+                assert [m.payload.rstrip(b".") for m in found[:70]] == [str(i).encode() for i in range(70)]
+                assert [m.seq for m in c.history("agents", "branch").messages] == [1, 4, 72]
+                info = {x["name"]: x for x in c.info()["streams"]}
+                assert info["empty"]["retain_bytes"] == 1_000_000 and info["agents"]["segments"] == 2
+                assert info["agents"]["consumers"][0]["pending"] == 2
+            s.stop()
+        s.start()
+        with s.client() as c:
+            got = [(m.seq, m.attempt) for m in c.pull("agents", "w", max=3).messages]
+            assert got == [(2, 2), (3, 2), (4, 1)], got
+
+
+def test_examples():
+    top = os.path.join(os.path.dirname(__file__), "..")
+    with Server("--listen", "127.0.0.1:7433"):
+        for name in ("workers", "resume", "branches"):
+            p = subprocess.run([sys.executable, f"{top}/examples/{name}.py"], env={**os.environ, "PYTHONPATH": f"{top}/clients/python"}, capture_output=True, text=True, timeout=30)
+            assert p.returncode == 0, (name, p.stdout, p.stderr)
 
 
 def main():

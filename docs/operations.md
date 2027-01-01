@@ -1,0 +1,149 @@
+# Running bloodstream
+
+## Install
+
+Take an archive from the [releases](https://github.com/AbdelStark/bloodstream/releases). The Linux program is static and runs on every x86-64 distribution. Check where it comes from:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify bloodstream-*.tar.gz --repo AbdelStark/bloodstream
+```
+
+[deploy/bloodstream.service](../deploy/bloodstream.service) is a systemd unit with its installation steps in the first lines. The container image takes its data directory from a volume:
+
+```sh
+docker run -d -p 127.0.0.1:7433:7433 -v bloodstream:/data ghcr.io/abdelstark/bloodstream:0.1.0
+```
+
+To build it yourself you need Blood 0.0.27 and a C compiler: `blood pkg fetch && blood build --release bloodstream.cli.main -o bloodstream`.
+
+## Tokens
+
+Without tokens everybody who can connect can do everything. That is fine on `127.0.0.1` of a machine that is only yours, and nowhere else.
+
+```sh
+bloodstream token importer --role write --stream 'team-*'
+```
+
+This prints the token once, and an entry with its SHA-256 for the token file:
+
+```json
+[
+  {"name": "importer", "sha256": "44a8…", "role": "write", "streams": ["team-*"]},
+  {"name": "ops", "sha256": "0b1e…", "role": "admin", "streams": []}
+]
+```
+
+Start the server with `--tokens tokens.json`. After a change send it a `SIGHUP`: new rights count at once, also for clients that are connected, and clients whose token is gone are disconnected. A file with a mistake is reported and changes nothing.
+
+| Role | Allows |
+|---|---|
+| `read` | read messages and histories, see the state of streams |
+| `write` | the same, and publish, fork, create and use work queues |
+| `admin` | the same, and create and delete streams; without a list of streams also replicate and promote |
+| `replica` | copy all streams, and read; for followers and backups |
+
+Clients pass their token in the environment variable `BLOODSTREAM_TOKEN` or with `--token`, which other users of the machine can see.
+
+## TLS
+
+bloodstream speaks plain TCP. The TLS package that comes with Blood calls itself unaudited, so this is left to a program with a longer history. [deploy/haproxy.cfg](../deploy/haproxy.cfg) has both sides, and the tests run it. The Python and TypeScript clients speak TLS themselves. For followers and the command line tool use the second half of that file, or a private network such as WireGuard.
+
+## Replication
+
+A follower copies every stream from a primary and answers readers. It takes no writes.
+
+```sh
+bloodstream serve --dir a --listen 10.0.0.1:7433 --tokens tokens.json --replicas 1
+BLOODSTREAM_FOLLOW_TOKEN=bs_… \
+bloodstream serve --dir b --listen 10.0.0.2:7433 --tokens tokens.json --replicas 1 --follow 10.0.0.1:7433
+```
+
+`--replicas n` decides what a confirmation means:
+
+| | A message is confirmed when | If the primary is lost for good |
+|---|---|---|
+| `0` | it is on the disk of the primary | the newest messages can be lost, usually the last milliseconds |
+| `1` | it is also on the disk of a follower | nothing that was confirmed is lost |
+| `n` | it is also on the disks of `n` followers | the same, even if `n - 1` followers go with it |
+
+The price of `--replicas` above 0 is that publishing stops while too few followers are connected. With one more follower than `n` you can restart any of them. Readers of the primary see a message only once it is confirmed. Readers of a follower see it as soon as that follower has it.
+
+A follower with nothing in its directory copies everything first. If it was away for longer than the primary keeps its messages, it copies the stream again. If its files are damaged, it copies the stream again.
+
+### Failover
+
+**bloodstream does not decide by itself that a primary is dead.** One server that cannot reach another cannot tell whether it is down or only unreachable, and two primaries would be worse than none. A person, or an orchestrator that can make sure, does this:
+
+1. Stop the old primary, or cut it off. Stop the other followers too if there are more than one. An old primary with `--replicas 1` or more that has no follower left confirms nothing any more. One that still has a follower goes on, and then there are two primaries.
+2. Choose the follower that has the most: compare `last_seq` in `bloodstream info`. With `--replicas n` and more than `n` followers this matters.
+3. `bloodstream promote -s 10.0.0.2:7433`. It takes writes at once, or, if it was started with `--replicas`, as soon as it has followers itself.
+4. Point the other followers at the new primary and restart them. They go on where they were.
+5. Start the old machine with an empty directory as a follower of the new one. Its old data may have an end that nobody else has, so bloodstream refuses to reuse it. Delete it when you are sure.
+
+Before the next restart of the promoted server, remove `--follow` from its command line: it is the primary now, and refuses to start with that flag.
+
+Clients take several addresses, and find the primary among them: `-s 10.0.0.1:7433,10.0.0.2:7433`. They should publish with message ids, so that they can repeat a request whose answer they did not get.
+
+Every promotion begins a new lineage, a random number in `lineage.json`. A server only copies from the lineage that it knows or from one that continues it, and compares a checksum of the logs before each piece. If two logs differ, copying stops with an error in the log and in `/readyz`, and nothing is overwritten.
+
+A stream that is deleted on the primary is deleted on the followers, but its files stay in `removed/` there for a day.
+
+## Backup
+
+```sh
+bloodstream backup /backup/bloodstream -s 127.0.0.1:7433
+```
+
+This copies all streams of a running server and checks the copy. Run it again into the same directory, and it brings only what is new. A `replica` token is enough. To restore, copy the directory and start a server on it: `bloodstream serve --dir /restored`.
+
+A snapshot of the whole file system, taken at one moment, works as well.
+
+## Watching
+
+`--metrics 127.0.0.1:7434` answers plain HTTP without a token, so do not open it to strangers.
+
+- `/healthz`: 200 while the server runs. Restart it if this fails.
+- `/readyz`: 503 with a reason if a stream is shut, followers are missing for `--replicas`, or a follower has no connection.
+- `/metrics`: for Prometheus.
+
+Worth an alert:
+
+| Metric | |
+|---|---|
+| `bloodstream_stream_failed`, `bloodstream_streams_damaged` above 0 | a stream is out of service |
+| `bloodstream_follower_silent_seconds` above 10, or no such line | a follower is gone |
+| `bloodstream_follower_behind_bytes` growing | a follower is too slow |
+| `bloodstream_consumer_waiting` growing | workers are too slow, or there are none |
+| `bloodstream_round_seconds`, the slowest buckets | the disk is slow |
+| `bloodstream_requests_denied_total` growing | a wrong or old token |
+| free space of the disk, from the system | see below |
+
+Delivered messages of a work queue that failed `max_deliver` times are in `$dead.<queue>.<subject>`: `bloodstream sub STREAM -f '$dead.>'`.
+
+## Limits
+
+| | Default | |
+|---|---:|---|
+| `--max-connections` | 4096 | more are closed at once; raise `LimitNOFILE` with it |
+| `--max-streams` | 1024 | |
+| `--max-bytes` | none | publishing is refused above this size of all logs, and reading goes on. Set it below the size of the disk |
+| `retain_bytes`, `retain_ms` of a stream | none | the oldest segments are deleted |
+
+Memory: about 115 bytes for each subject with a message in the log, about 105 bytes for each message id within the window of the stream (`dedupe_ms`), and a few kilobytes for each connection. Measured with short names and a million of each.
+
+## When something is wrong
+
+**The disk is full, or a write fails.** The stream is shut, connections that wrote to it are closed, and the other streams go on. Make room and restart the server. It reads back what is really on the disk. Nothing that was confirmed is missing.
+
+**The log says `dropped … bytes after the last whole commit`.** The server was killed while it wrote. Those bytes were never confirmed. They are kept in a `.torn` file next to the segment, which you can delete.
+
+**A stream is out of service because its files are damaged.** `bloodstream verify --dir …` names the file and the position, also while the server runs. On a follower, or if there is one, this heals itself: promote the follower, or delete the stream's directory on the follower. On a server without followers take the stream's directory from a backup.
+
+**`is in use by another server`.** Only one process can have a data directory. Do not put it on a network file system: locks and flushes do not mean the same there.
+
+## Upgrades
+
+Until version 1.0 a release may need a change in clients or in the command line, and the [changelog](../CHANGELOG.md) says so. Data that a released version has written can be read by every later one, and a test holds on to a directory from the first release. Going back to an older version is not promised. Upgrade the followers first, then the primary.
+
+`SIGTERM` commits, flushes and ends the server, usually within milliseconds.

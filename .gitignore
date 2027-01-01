@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 /bloodstream-data/
 /bloodstream
+/dist/

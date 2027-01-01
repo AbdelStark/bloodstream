@@ -27,6 +27,12 @@ pub const OP_CONSUMER_CREATE: u8 = 9
 pub const OP_CONSUMER_DELETE: u8 = 10
 pub const OP_PULL: u8 = 11
 pub const OP_SETTLE: u8 = 12
+/// Replication: which streams there are.
+pub const OP_TOPICS: u8 = 13
+/// Replication: the bytes of a stream's log from an address on.
+pub const OP_FOLLOW: u8 = 14
+/// Makes a follower the primary.
+pub const OP_PROMOTE: u8 = 15
 /// Set in the `op` of a reply.
 pub const OP_REPLY: u8 = 128
 /// The `op` of a refusal: `code: u16`, then a text.
@@ -48,6 +54,10 @@ pub const SETTLE_DONE: u8 = 1
 pub const SETTLE_RETRY: u8 = 2
 pub const SETTLE_EXTEND: u8 = 3
 
+/// What a server is, in the answer to `HELLO`.
+pub const ROLE_PRIMARY: u8 = 1
+pub const ROLE_FOLLOWER: u8 = 2
+
 /// Why the server refused a request.
 @derive(Copy, Eq)
 pub enum Code {
@@ -62,6 +72,12 @@ pub enum Code {
     TooLarge
     /// The disk refused. The stream stays closed until the server restarts.
     Storage
+    /// This server is a follower. Only the primary takes writes.
+    Follower
+    /// The token does not allow this.
+    Forbidden
+    /// A limit of the server is reached.
+    Full
     Unknown
 }
 
@@ -69,7 +85,7 @@ pub enum Code {
 pub fn Code.number(c: Code) -> u16 {
     match c {
         .BadRequest => 1, .Unauthorized => 2, .NotFound => 3, .Exists => 4, .Conflict => 5,
-        .LeaseLost => 6, .TooLarge => 7, .Storage => 8, .Unknown => 0,
+        .LeaseLost => 6, .TooLarge => 7, .Storage => 8, .Follower => 9, .Forbidden => 10, .Full => 11, .Unknown => 0,
     }
 }
 
@@ -77,7 +93,7 @@ pub fn Code.number(c: Code) -> u16 {
 pub fn Code.from_number(n: u16) -> Code {
     match n {
         1 => .BadRequest, 2 => .Unauthorized, 3 => .NotFound, 4 => .Exists, 5 => .Conflict,
-        6 => .LeaseLost, 7 => .TooLarge, 8 => .Storage, _ => .Unknown,
+        6 => .LeaseLost, 7 => .TooLarge, 8 => .Storage, 9 => .Follower, 10 => .Forbidden, 11 => .Full, _ => .Unknown,
     }
 }
 
@@ -86,7 +102,8 @@ pub fn Code.name(c: Code) -> str {
     match c {
         .BadRequest => "bad request", .Unauthorized => "unauthorized", .NotFound => "not found",
         .Exists => "already exists", .Conflict => "conflict", .LeaseLost => "lease lost",
-        .TooLarge => "too large", .Storage => "storage failure", .Unknown => "unknown error",
+        .TooLarge => "too large", .Storage => "storage failure",
+        .Follower => "not the primary", .Forbidden => "forbidden", .Full => "limit reached", .Unknown => "unknown error",
     }
 }
 
@@ -182,4 +199,28 @@ pub fn frame_len(b: [u8], at: u64, most: u64) -> Option<u64> {
     let n = std.bytes.load_u32_le(b, at).to_u64()
     if n < FRAME_HEADER - 4 || n > most { return .None }
     if b.len() - at < n + 4 { .Some(0) } else { .Some(n + 4) }
+}
+
+/// The address that `s` names: an IP address or the name of a host, `:`, and a port. Without a
+/// port it is `DEFAULT_PORT`. Looking up a name can take seconds.
+pub fn resolve(s: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.Malformed } {
+    let whole: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(s)
+    if whole is .Some(a) { return a }
+    let parts = s.split(":")
+    if parts.len() > 2 || parts[0].is_empty() { fail std.Malformed { at: 0 } }
+    let port = DEFAULT_PORT
+    if parts.len() == 2 {
+        let n = parts[1].parse_u64() ?? 0
+        if n == 0 || n > 65_535 { fail std.Malformed { at: 0 } }
+        port = n.to_u16()
+    }
+    let hosts = std.sys.Dns.resolve(parts[0]) catch { _ => fail std.Malformed { at: 0 } }
+    // IPv4 first: a name for both is often only served on one.
+    for v4 in [true, false] {
+        for h in hosts {
+            let a: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(h, port)
+            if a is .Some(x) { if x.is_v4() == v4 { return x } }
+        }
+    }
+    fail std.Malformed { at: 0 }
 }

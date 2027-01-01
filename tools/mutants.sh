@@ -19,18 +19,27 @@ if text.count(old) != 1:
     sys.exit(f"{path}: expected the text once: {old}")
 open(path, "w").write(text.replace(old, new))
 PY
-  (cd "$dir" && blood test --db "$dir/.db" server -k cut --shrink-probes 0 >log 2>&1; echo $? >code) &
+  (cd "$dir" && blood test --db "$dir/.db" server -k cut -k copy --engine native --shrink-probes 0 >log 2>&1
+    blood test --db "$dir/.db" server -k cut -k copy --engine native --seeds 60 --shrink-probes 0 >>log 2>&1) &
 }
 
+# The unchanged code must pass, or a catch means nothing.
+mutant unchanged server/stream.blood 'if wait { sync_file(s.active)? }' 'if wait { sync_file(s.active)? }'
 mutant no-flush server/stream.blood 'if wait { sync_file(s.active)? }' ''
 mutant split-batches server/stream.blood 'if !r.more() {' 'if true {'
 mutant no-checksum server/stream.blood 'if !r.intact(b) { break }' ''
 mutant roll-without-flush server/stream.blood 'sync_file(s.active)?
         write_index(mut s)' 'write_index(mut s)'
+mutant copy-without-flush server/copy.blood 'write_file(s.active, piece.addr - piece.base, b)?
+            sync_file(s.active)?' 'write_file(s.active, piece.addr - piece.base, b)?'
+mutant ship-before-flush server/stream.blood 's.sync == .Never { s.tail_addr }' 'true { s.tail_addr }'
+mutant take-unchecked server/copy.blood 'if !r.intact(b) { fail Damaged { what: "the copy of segment $base is damaged" } }' ''
 wait
 for dir in "$work"/*/; do
   name=$(basename "$dir")
-  if grep -q 'refused=0' "$dir/log" && grep -q 'fail cases' "$dir/log"; then
+  if [ "$name" = unchanged ]; then
+    if [ "$(grep -c '^ok .*failed=0.*refused=0' "$dir/log")" = 2 ]; then echo "passes   $name"; else echo "BROKEN   $name"; tail -20 "$dir/log"; bad=1; fi
+  elif grep -q 'refused=0' "$dir/log" && grep -q 'fail cases' "$dir/log"; then
     echo "caught   $name"
   else
     echo "MISSED   $name"; tail -5 "$dir/log"; bad=1

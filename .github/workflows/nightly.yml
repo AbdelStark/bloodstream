@@ -1,0 +1,29 @@
+# Longer runs of what ci.yml does for a moment: kills, failovers, damaged input, random crash tests.
+name: nightly
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  long:
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - python3 tests/soak.py ./bloodstream 45
+          - python3 tests/fuzz.py ./bloodstream 1800
+          - blood test server --engine native --seeds 20000 --skip-tag slow
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - run: blood build --release bloodstream.cli.main -o bloodstream
+      - run: ${{ matrix.run }}

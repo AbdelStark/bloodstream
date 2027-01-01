@@ -1,18 +1,23 @@
 # Security
 
-This is pre-alpha software. Report a vulnerability privately through [GitHub](https://github.com/AbdelStark/bloodstream/security/advisories/new), not in a public issue.
+Report a vulnerability privately through [GitHub](https://github.com/AbdelStark/bloodstream/security/advisories/new), not in a public issue. You get an answer as soon as the maintainer has read it, which is one person. Fixes go into the newest version only.
 
 What the server does:
 
-- It listens on localhost unless it is told otherwise.
-- With a token, it answers nothing but `HELLO` until the token was sent. Pass the token in `BLOODSTREAM_TOKEN`, because other users of the machine can see arguments.
+- It listens on localhost unless it is told otherwise, and warns when it listens elsewhere without tokens.
+- With tokens, it answers nothing but `HELLO` until a good one has come, takes at most 1024 bytes in a request until then, and hangs up after 10 seconds.
+- A token has a [role](docs/operations.md#tokens) and a list of streams. The server keeps the SHA-256 of each token and compares in constant time at the level of the source. Tokens made by `bloodstream token` are 256 random bits.
+- It limits the connections, the streams and, if told so, the bytes on the disk.
+- It treats everything from the network and from the disk as untrusted, also what a follower gets from its primary.
 
 What it does not do:
 
-- There is no TLS. On a network that others can read, put it behind a tunnel.
-- There are no accounts. Who has the token can read and delete every stream.
-- There is no limit on the number of connections, streams, subjects or consumers. A client with the token can use up the memory and the disk.
+- There is no TLS. On a network that others can read, tokens and messages can be read too. Use the [proxy setup](docs/operations.md#tls) or a private network.
+- It does not limit the rate of requests, or the memory for subjects: a client that may write can fill both with subjects of its own. `--max-bytes` puts a bound on it.
+- `/metrics`, `/healthz` and `/readyz` need no token and show the names of streams and consumers.
+- It does not encrypt files. Use an encrypted disk.
+- Nobody outside of the project has audited it.
 
-A request that crashes the server, makes it loop, reads outside of a stream, or gets an answer without the token is a vulnerability.
+A request that crashes the server, makes it loop, reads outside of a stream, or gets more than its token allows is a vulnerability.
 
 Messages are data from strangers to the agent that reads them. bloodstream does not look at them, and an agent should not follow instructions that it finds there.

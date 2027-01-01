@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import socket
+import ssl
 import struct
 import zlib
 from dataclasses import dataclass, field
@@ -30,7 +31,7 @@ NEW = "new"
 _HEADER = struct.Struct("<IIQQQBBHHH")
 _CODES = {
     1: "bad request", 2: "unauthorized", 3: "not found", 4: "already exists", 5: "conflict",
-    6: "lease lost", 7: "too large", 8: "storage failure",
+    6: "lease lost", 7: "too large", 8: "storage failure", 9: "follower", 10: "forbidden", 11: "full",
 }
 
 
@@ -100,9 +101,40 @@ class Work:
     deadline_ms: int = 0
 
 
-def connect(host: str = "127.0.0.1", port: int = 7433, token: str = "", timeout: float = 10.0) -> Client:
-    """Connects and says hello. `timeout` is how long to wait for an answer beyond what a request asks for."""
-    return Client(host, port, token, timeout)
+def connect(
+    host: str | Iterable[str] = "127.0.0.1", port: int = 7433, token: str = "", timeout: float = 10.0,
+    tls: ssl.SSLContext | bool = False,
+) -> Client:
+    """Connects and says hello.
+
+    `host` can also be a list of `host` or `host:port`. Then this connects to the primary among them,
+    or to a follower, which only answers readers, if none of them is the primary. After `Lost`, or
+    `Refused` with the code "follower", connect again.
+
+    `timeout` is how long to wait for an answer beyond what a request asks for. `tls` is for a proxy
+    in front of the server: `True` for the certificates that the system trusts, or a context.
+    """
+    if isinstance(host, str):
+        return Client(host, port, token, timeout, tls)
+    spare, why = None, Lost("no address")
+    for where in host:
+        name, colon, digits = where.rpartition(":")
+        try:
+            c = Client(name if colon else where, int(digits) if colon else port, token, timeout, tls)
+        except OSError as e:
+            why = e
+            continue
+        if not c.follower:
+            if spare:
+                spare.close()
+            return c
+        if spare:
+            c.close()
+        else:
+            spare = c
+    if spare:
+        return spare
+    raise why if isinstance(why, Lost) else Lost(str(why)) from why
 
 
 def _short(s: str) -> bytes:
@@ -136,13 +168,26 @@ def _records(b: memoryview) -> Iterator[Message]:
 
 
 class Client:
-    def __init__(self, host: str, port: int, token: str, timeout: float):
+    def __init__(self, host: str, port: int, token: str = "", timeout: float = 10.0, tls: ssl.SSLContext | bool = False):
         self._timeout = timeout
         self._corr = 0
         self._sock = socket.create_connection((host, port), timeout)
         self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            if tls:
+                context = ssl.create_default_context() if tls is True else tls
+                self._sock = context.wrap_socket(self._sock, server_hostname=host)
+        except BaseException:
+            self._sock.close()
+            raise
         self._in = self._sock.makefile("rb")
-        self._ask(1, struct.pack("<H", PROTOCOL_VERSION) + _short(token))
+        try:
+            hello = self._ask(1, struct.pack("<H", PROTOCOL_VERSION) + _short(token))
+        except BaseException:
+            self.close()
+            raise
+        #: Whether the server copies another one and takes no writes.
+        self.follower = len(hello) > 2 and hello[2] == 2
 
     def __enter__(self) -> Client:
         return self
@@ -184,6 +229,11 @@ class Client:
 
     def delete_stream(self, name: str):
         self._ask(3, _short(name))
+
+    def promote(self):
+        """Makes the follower that this is connected to the primary. The old primary must be stopped first."""
+        self._ask(15, b"")
+        self.follower = False
 
     def info(self, stream: str = "") -> dict:
         return json.loads(bytes(self._ask(4, _short(stream))))

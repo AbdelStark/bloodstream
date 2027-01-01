@@ -1,0 +1,140 @@
+/// Copying a log to another server, byte for byte.
+///
+/// A follower asks for the bytes from an address on. Since it writes and flushes what it gets
+/// before it asks for more, the address in its next request says what it has on its disk. Pieces
+/// end where a batch ends, so a follower never holds half of one.
+namespace bloodstream.server
+
+/// Which part of the log `Stream.ship` appended.
+@derive(Copy)
+pub struct Piece {
+    /// The segment that it is from.
+    pub base: u64
+    /// The address of its first byte.
+    pub addr: u64
+}
+
+/// Appends whole batches from `addr` on, about `max_bytes` of them and from one segment only. A
+/// piece that begins a segment contains its header. If `addr` was deleted already, the piece begins
+/// with the oldest segment instead. Nothing is appended if the log ends at `addr`.
+pub fn Stream.ship(mut s: Stream, addr: u64, max_bytes: u64, mut out: std.bytes.Bytes) -> Piece needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let from = std.num.max(addr, s.first_addr())
+    let base = s.segments[segment_of(s, from)].base
+    let piece = Piece { base, addr: from }
+    let end = s.shippable()
+    if from >= end { return piece }
+    let start = out.len()
+    let want = std.num.max(max_bytes, 64)
+    let at = if from == base { start + SEGMENT_HEADER } else { start }
+    let good = start
+    loop {
+        let here = from + out.len() - start
+        let got = if here < end { read_log(mut s, here, std.num.min(want, end - here), mut out)? } else { 0 }
+        loop {
+            match bloodstream.parse(out, at) {
+                .Whole(r) => {
+                    at += r.len
+                    if !r.more() { good = at }
+                },
+                .Short { .. } => break,
+                .Bad => fail Damaged { what: "${s.dir}: damaged record at address ${from + at - start}" },
+            }
+        }
+        if good > start { break }
+        if got == 0 { fail Damaged { what: "${s.dir}: cut record at address ${from + at - start}" } }
+    }
+    out.truncate(good)
+    piece
+}
+
+/// A checksum of the last bytes before `addr`. Two logs that have the same one at the same address
+/// are the same up to there, because every record holds a time and a checksum of its own. 0 if
+/// those bytes are not there.
+pub fn Stream.fingerprint(mut s: Stream, addr: u64) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if addr <= s.first_addr() || addr > s.tail_addr { return 0 }
+    let base = s.segments[segment_of(s, addr - 1)].base
+    let from = std.num.max(base, addr.saturating_sub(FINGERPRINT))
+    let b = std.bytes.Bytes.new()
+    let _ = read_log(mut s, from, addr - from, mut b)?
+    std.hash.crc32(b)
+}
+
+priv const FINGERPRINT: u64 = 256
+
+/// Checks that `b` is whole, undamaged batches, after the header of the segment at `base` if
+/// `begins`. Answers the sequence number in that header, or 0.
+priv fn check_piece(b: [u8], base: u64, begins: bool) -> u64 fails { Damaged } {
+    let seq: u64 = 0
+    let at: u64 = 0
+    if begins {
+        let .Some((first, _)) = read_segment_header(b, base) else { fail Damaged { what: "the copy of segment $base has no header" } }
+        seq = first
+        at = SEGMENT_HEADER
+    }
+    let open = true
+    while at < b.len() {
+        let .Whole(r) = bloodstream.parse(b, at) else { fail Damaged { what: "the copy of segment $base is cut" } }
+        if !r.intact(b) { fail Damaged { what: "the copy of segment $base is damaged" } }
+        open = r.more()
+        at += r.len
+    }
+    if open { fail Damaged { what: "the copy of segment $base ends inside a batch" } }
+    seq
+}
+
+/// Appends a piece of another server's log. When this returns, it is on the disk and part of the state.
+pub fn Stream.take(mut s: Stream, piece: Piece, b: [u8], now: u64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    if s.failed { fail std.sys.io(.Invalid, s.dir) }
+    let last = s.segments.len() - 1
+    let begins = piece.addr == piece.base
+    if piece.addr != s.tail_addr || (!begins && piece.base != s.segments[last].base) {
+        fail Damaged { what: "${s.dir}: the copy goes on at ${piece.addr}, expected ${s.tail_addr}" }
+    }
+    let seq = check_piece(b, piece.base, begins)?
+    if begins && seq != s.next_seq { fail Damaged { what: "${s.dir}: the copy goes on with message $seq, expected ${s.next_seq}" } }
+    let done = try {
+        if begins {
+            sync_file(s.active)?
+            write_index(mut s)
+            let path = segment_path(s.dir, piece.base, "seg")
+            std.sys.Fs.write_durable(path, b, .Stable)?
+            let fd = open_file(path, .ReadWrite)?
+            close_file(s.active)
+            s.active = fd
+            s.segments.push(Segment { base: piece.base, base_seq: seq, len: 0, last_time: s.time, marks: [] })
+        } else {
+            write_file(s.active, piece.addr - piece.base, b)?
+            sync_file(s.active)?
+        }
+    }
+    if done is .Err(e) {
+        s.failed = true
+        fail e
+    }
+    let i = s.segments.len() - 1
+    s.segments[i].len += b.len()
+    s.tail_addr += b.len()
+    s.flushed = s.tail_addr
+    let oldest_id = now.saturating_sub(s.config.dedupe_ms * 1000)
+    let at = if begins { SEGMENT_HEADER } else { 0 }
+    while at < b.len() {
+        let .Whole(r) = bloodstream.parse(b, at) else { break }
+        absorb(mut s, b, r, piece.addr + at, true, oldest_id)
+        at += r.len
+    }
+    show(mut s)
+}
+
+/// Creates a stream from the first piece of a copy.
+pub fn create_copy(dir: str, name: str, config: bloodstream.StreamConfig, uid: str, piece: Piece, b: [u8], now: u64) -> Stream
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged }
+{
+    if piece.addr != piece.base { fail Damaged { what: "$dir: the copy does not begin with a segment" } }
+    let _ = check_piece(b, piece.base, true)?
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_durable(segment_path(dir, piece.base, "seg"), b, .Stable)?
+    write_config(dir, config, uid)?
+    sync_parent(dir)?
+    open_stream(dir, name, .Always, now)?
+}

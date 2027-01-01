@@ -1,0 +1,11 @@
+/// The server's own log: one line for each event, on standard error.
+namespace bloodstream.server
+
+@derive(Copy, Eq)
+priv enum Level { Info, Warn, Error }
+
+/// Writes one line, with the level first. systemd and container runtimes add the time.
+priv fn log(level: Level, text: str) needs { std.sys.Stdio } {
+    let word = match level { .Info => "info", .Warn => "warn", .Error => "error" }
+    std.sys.Stdio.eprintln("bloodstream $word: $text")
+}

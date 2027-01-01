@@ -10,9 +10,23 @@ pub struct Options {
     /// Where the data lives. One server at a time can use it.
     pub dir: str
     pub address: std.sys.SocketAddr
-    pub sync: Sync
-    /// What clients must say first; empty for no check.
-    pub token: str
+    pub sync: Sync = .Always
+    /// A token that allows everything; empty for none.
+    pub token: str = ""
+    /// A file with tokens, read again on `SIGHUP`; empty for none.
+    pub token_file: str = ""
+    /// Where `GET /metrics`, `/healthz` and `/readyz` are answered.
+    pub metrics: Option<std.sys.SocketAddr> = .None
+    /// The primary to copy, as `host:port`; empty for a server of its own.
+    pub follow: str = ""
+    /// The token for the primary.
+    pub follow_token: str = ""
+    /// Followers that must have a commit before anybody hears of it.
+    pub replicas: u64 = 0
+    /// End once the copy holds what the primary had at the start. Nobody can connect.
+    pub once: bool = false
+    pub max_connections: u64 = 4096
+    pub limits: Limits = Limits {}
 }
 
 /// Why the server could not start, or stopped.
@@ -23,6 +37,13 @@ pub const SYNC_EVERY_MS: u64 = 100
 
 priv const LISTENER: u64 = std.u64.MAX
 priv const SIGNALS: u64 = std.u64.MAX - 1
+priv const WEB: u64 = std.u64.MAX - 2
+/// Time that a client has for its `HELLO` or its HTTP request, in milliseconds.
+priv const PATIENCE_MS: u64 = 10_000
+/// Silence after which the connection to the primary is given up. It should speak every second.
+priv const SILENCE_MS: u64 = 10_000
+/// Longest request of a client that has not shown a token yet.
+priv const MAX_STRANGER: u64 = 1024
 /// Most bytes read from one socket in one round.
 priv const READ_MOST: u64 = 2_097_152
 priv const READ_STEP: u64 = 262_144
@@ -34,12 +55,27 @@ priv struct Loop {
     conns: Vec<Conn>
     free: Vec<u64>
     next_gen: u64
+    open: u64
+    max_connections: u64
+    /// Connections that were turned away.
+    rejected: u64
+    /// How long rounds with work took, and how many.
+    rounds: Histogram
+    /// The slot of the connection to the primary.
+    upstream: Option<u64>
+    /// It is being set up.
+    dialing: bool
+    /// When it last said something, and when to try again.
+    heard_at: u64
+    dial_at: u64
+    /// The last failure to connect, to say it once.
+    trouble: str
 }
 
 /// Runs a server until it gets `SIGINT` or `SIGTERM`. Everything that was answered is on the disk
 /// when this returns.
 pub fn serve(o: Options)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { Stopped }
 {
     std.sys.Fs.make_dir_all(o.dir) catch { e => fail stopped(e) }
@@ -61,32 +97,46 @@ priv fn clock() -> Now needs { std.sys.Clock } {
 }
 
 priv fn serve_locked(o: Options)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { Stopped }
 {
-    let e = open_engine(o.dir, o.sync, o.token, clock().wall) catch {
+    let grants = grants_of(o) catch { Damaged { what } => fail Stopped { why: what } }
+    if !o.once && grants.is_empty() && !is_local(o.address) { log(.Warn, "listening on ${o.address.text()} without a token: everybody who can reach it can read and delete") }
+    let setup = Setup { dir: o.dir.clone(), sync: o.sync, grants, replicas: o.replicas, limits: o.limits, follow: !o.follow.is_empty() }
+    let e = open_engine(move setup, clock().wall) catch {
         Damaged { what } => fail Stopped { why: what },
         std.sys.IoError { path, kind } => fail stopped(std.sys.IoError { path, kind }),
     }
-    let signals = std.sys.Signals.open([.Int, .Term]) catch { err => fail stopped(err) }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { err => fail stopped(err) }
     defer std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => {} }
-    let listener = listen(o.address) catch { err => fail stopped(err) }
-    defer close_socket(listener)
-    let l = Loop { poll: std.sys.Poll.open() catch { err => fail stopped(err) }, conns: [], free: [], next_gen: 1 }
+    let listener: i32 = if o.once { -1 } else { listen(o.address) catch { err => fail stopped(err) } }
+    defer { if listener >= 0 { close_socket(listener) } }
+    let web: i32 = if o.metrics is .Some(a) { listen(a) catch { err => fail stopped(err) } } else { -1 }
+    defer { if web >= 0 { close_socket(web) } }
+    let l = Loop {
+        poll: std.sys.Poll.open() catch { err => fail stopped(err) }, conns: [], free: [], next_gen: 1,
+        open: 0, max_connections: o.max_connections, rejected: 0, rounds: Histogram.new(),
+        upstream: .None, dialing: false, heard_at: 0, dial_at: 0, trouble: "",
+    }
     let ended = try {
-        std.sys.Poll.register(mut l.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        if !o.once { std.sys.Poll.register(mut l.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))? }
+        if web >= 0 { std.sys.Poll.register(mut l.poll, web, std.sys.Token { raw: WEB }, std.sys.Interest.of(.Readable))? }
         if std.sys.Signals.poll_fd(signals) is .Some(fd) {
             std.sys.Poll.register(mut l.poll, fd.raw_fd(), std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
         }
-        std.sys.Stdio.eprintln("bloodstream $VERSION on ${listening_on(o.address, listener)}, data in ${o.dir}, ${e.topics.len()} streams")
-        run(mut l, mut e, listener, signals)?
+        if web >= 0 { if o.metrics is .Some(a) { log(.Info, "metrics on ${listening_on(a, web)}") } }
+        let what = if e.is_follower() { "follower of ${o.follow}" } else { "primary" }
+        if !o.once { log(.Info, "$VERSION on ${listening_on(o.address, listener)}, $what, data in ${o.dir}, ${e.topics.len()} streams") }
+        run(mut l, mut e, o, listener, web, signals)?
     }
     for c in l.conns { if c.fd >= 0 { close_socket(c.fd) } }
     std.sys.Poll.close(mut l.poll) catch { std.sys.IoError { .. } => {} }
+    let why = if !o.once || e.is_caught_up() { "" } else if !l.trouble.is_empty() { l.trouble.clone() } else if !e.copy_trouble().is_empty() { e.copy_trouble() } else { "the copy is not complete" }
     let clean = e.close()
+    if !why.is_empty() { fail Stopped { why } }
     if ended is .Err(err) { fail stopped(err) }
     if !clean { fail Stopped { why: "${o.dir}: the last flush failed" } }
-    std.sys.Stdio.eprintln("bloodstream stopped")
+    if !o.once { log(.Info, "stopped") }
 }
 
 priv fn listen(a: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -110,8 +160,27 @@ priv fn listening_on(a: std.sys.SocketAddr, listener: i32) -> str needs { std.sy
 
 priv fn close_socket(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 
-priv fn run(mut l: Loop, mut e: Engine, listener: i32, signals: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+/// The tokens of the options and of the token file.
+priv fn grants_of(o: Options) -> Vec<Grant> needs { std.sys.Fs } fails { Damaged } {
+    let out: Vec<Grant> = []
+    if !o.token_file.is_empty() {
+        let text = std.sys.Fs.read_text(o.token_file) catch {
+            std.Malformed { .. } => fail Damaged { what: "${o.token_file}: not text" },
+            std.sys.IoError { path, kind } => fail Damaged { what: "$path: ${kind.message()}" },
+        }
+        out = read_grants(text)?
+    }
+    if !o.token.is_empty() { out.push(master_grant(o.token)) }
+    out
+}
+
+priv fn is_local(a: std.sys.SocketAddr) -> bool {
+    let t = a.text()
+    t.starts_with("127.") || t.starts_with("[::1]")
+}
+
+priv fn run(mut l: Loop, mut e: Engine, o: Options, listener: i32, web: i32, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError }
 {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
@@ -120,61 +189,187 @@ priv fn run(mut l: Loop, mut e: Engine, listener: i32, signals: std.sys.SignalWa
     let tidy_at = now.mono
     let flush_at = now.mono
     loop {
+        if e.is_follower() && l.upstream is .None && now.mono >= l.dial_at {
+            dial_primary(mut l, mut e, o, now)
+            if l.upstream is .Some(_) && !l.dialing { wake = now.mono }
+        }
         let until = std.num.min(wake, tidy_at)
         let wait = until.saturating_sub(now.mono) * 1_000_000
         events.clear()
         let _ = std.sys.Poll.wait(mut l.poll, mut events, .Some(wait))?
         now = clock()
+        let began = std.sys.Clock.now()
         e.set_time(now)
         for ev in events {
-            if ev.token.raw == LISTENER { accept(mut l, listener) }
+            if ev.token.raw == LISTENER { accept(mut l, listener, false, now) }
+            else if ev.token.raw == WEB { accept(mut l, web, true, now) }
             else if ev.token.raw == SIGNALS {
-                if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+                match std.sys.Signals.try_recv(signals)? {
+                    .None => {},
+                    .Some(.Hup) => reload(mut l, mut e, o),
+                    .Some(_) => return,
+                }
             } else {
                 let i = ev.token.raw
                 if i >= l.conns.len() || l.conns[i].fd < 0 { continue }
                 if ev.writable { l.conns[i].blocked = false }
+                if l.conns[i].upstream && l.dialing {
+                    if ev.writable || ev.hangup || ev.error { finish_dial(mut l, mut e, i, o, now) }
+                    continue
+                }
                 if ev.readable || ev.hangup || ev.error { receive(mut l, i) }
-                work(mut l.conns[i], i, mut e, now)
+                serve_one(mut l, i, mut e, now)
             }
         }
-        for i in 0..l.conns.len() { if l.conns[i].held { work(mut l.conns[i], i, mut e, now) } }
+        for i in 0..l.conns.len() { if l.conns[i].held { serve_one(mut l, i, mut e, now) } }
         // Nothing is sent before this point: an answer must not overtake the commit it speaks of.
         wake = e.settle_round(mut l.conns, now)
         for i in 0..l.conns.len() {
             if l.conns[i].fd < 0 { continue }
             // Before sending: after a failed commit, `out` holds answers that are not true.
-            if !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].out.len() > 0 { send(mut l, i) }
-            if l.conns[i].broken { hang_up(mut l, i) }
+            if !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].safe > l.conns[i].sent { send(mut l, i) }
+            if l.conns[i].broken { hang_up(mut l, i, now) }
             else if (l.conns[i].held && l.conns[i].out.len() < OUT_MOST) || (l.conns[i].choked && l.conns[i].out.len() == 0) { wake = now.mono }
         }
+        if o.once && (e.is_caught_up() || !e.stuck().is_empty() || !e.copy_trouble().is_empty() || !l.trouble.is_empty()) { return }
+        if events.len() > 0 { l.rounds.add((std.sys.Clock.now() - began) / 1000) }
         now = clock()
         if now.mono >= tidy_at {
             let flush_due = now.mono >= flush_at
             e.tidy(now, flush_due)
             tidy_at = now.mono + if e.sync == .Interval { SYNC_EVERY_MS } else { 1000 }
             if flush_due { flush_at = now.mono + SYNC_EVERY_MS }
+            lose_patience(mut l, e, now)
         }
     }
 }
 
-priv fn accept(mut l: Loop, listener: i32) needs { std.sys.Net, std.sys.Poll } {
+priv fn reload(mut l: Loop, mut e: Engine, o: Options) needs { std.sys.Fs, std.sys.Stdio } {
+    if o.token_file.is_empty() { return }
+    let grants = grants_of(o) catch { Damaged { what } => { log(.Error, "$what. The tokens stay as they were"); return } }
+    log(.Info, "${grants.len()} tokens")
+    e.set_grants(move grants, mut l.conns)
+}
+
+/// Disconnects clients that never said who they are, and a primary that fell silent.
+priv fn lose_patience(mut l: Loop, e: Engine, now: Now) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..l.conns.len() {
+        if l.conns[i].fd < 0 { continue }
+        if l.conns[i].upstream {
+            // After a promotion there is nothing to copy any more.
+            if now.mono > l.heard_at + SILENCE_MS || !e.is_follower() { hang_up(mut l, i, now) }
+        } else if now.mono > l.conns[i].since + PATIENCE_MS && (l.conns[i].web || !e.is_known(l.conns[i])) { hang_up(mut l, i, now) }
+    }
+}
+
+// ---- The connection to the primary
+
+/// Longest wait before the next attempt, in milliseconds.
+priv const REDIAL_MS: u64 = 1000
+
+priv fn dial_primary(mut l: Loop, mut e: Engine, o: Options, now: Now) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio } {
+    l.dial_at = now.mono + REDIAL_MS
+    let address: Option<std.sys.SocketAddr> = try bloodstream.resolve(o.follow)
+    let .Some(a) = address else { complain(mut l, "${o.follow}: no such host"); return }
+    let started = std.sys.Net.connect_start(a) catch { err => { complain(mut l, "${o.follow}: ${err.kind.message()}"); return } }
+    let (raw, ready): (i32, bool) = match move started {
+        .Connected { fd } => (std.os.into_raw(move fd), true),
+        .InProgress { fd } => (std.os.into_raw(move fd), false),
+    }
+    let c = Conn.new(raw, l.next_gen)
+    c.upstream = true
+    c.since = now.mono
+    let interest = if ready { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+    let .Some(i) = add_conn(mut l, move c, interest) else { return }
+    l.upstream = .Some(i)
+    l.heard_at = now.mono
+    l.dialing = !ready
+    if ready { e.greet(mut l.conns[i], o.follow_token) }
+}
+
+priv fn finish_dial(mut l: Loop, mut e: Engine, i: u64, o: Options, now: Now) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let raw = l.conns[i].fd
+    let fd = std.os.from_raw(raw)
+    let done = try std.sys.Net.connect_finish(fd)
+    let _ = std.os.into_raw(move fd)
+    l.dialing = false
+    if done is .Err(err) {
+        complain(mut l, "${o.follow}: ${err.kind.message()}")
+        hang_up(mut l, i, now)
+        return
+    }
+    let changed = try std.sys.Poll.modify(mut l.poll, raw, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))
+    if changed is .Err(_) { hang_up(mut l, i, now); return }
+    log(.Info, "connected to the primary ${o.follow}")
+    l.trouble = ""
+    l.heard_at = now.mono
+    e.greet(mut l.conns[i], o.follow_token)
+}
+
+priv fn complain(mut l: Loop, what: str) needs { std.sys.Stdio } {
+    if l.trouble != what { log(.Warn, "the primary does not answer: $what") }
+    l.trouble = what.clone()
+}
+
+// ---- Clients
+
+priv fn add_conn(mut l: Loop, move c: Conn, interest: std.sys.Interest) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let raw = c.fd
+    let i = l.free.try_pop() ?? l.conns.len()
+    l.next_gen += 1
+    l.open += 1
+    if i == l.conns.len() { l.conns.push(move c) } else { l.conns[i] = c }
+    let watched = try std.sys.Poll.register(mut l.poll, raw, std.sys.Token { raw: i }, interest)
+    if watched is .Err(_) {
+        close_socket(raw)
+        l.conns[i] = Conn.new(-1, 0)
+        l.free.push(i)
+        l.open -= 1
+        return .None
+    }
+    .Some(i)
+}
+
+priv fn accept(mut l: Loop, listener: i32, web: bool, now: Now) needs { std.sys.Net, std.sys.Poll } {
     loop {
         let fd = std.os.from_raw(listener)
         let next: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(fd)
         let _ = std.os.into_raw(move fd)
         let .Some(client) = move next else { return }
         let raw = std.os.into_raw(move client)
-        let i = l.free.try_pop() ?? l.conns.len()
+        if l.open >= l.max_connections {
+            l.rejected += 1
+            close_socket(raw)
+            continue
+        }
         let c = Conn.new(raw, l.next_gen)
-        l.next_gen += 1
-        if i == l.conns.len() { l.conns.push(move c) } else { l.conns[i] = c }
-        let watched = try std.sys.Poll.register(mut l.poll, raw, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))
-        if watched is .Err(_) { hang_up(mut l, i) }
+        c.web = web
+        c.since = now.mono
+        let _ = add_conn(mut l, move c, std.sys.Interest.of(.Readable))
     }
 }
 
-priv fn hang_up(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+/// Works through what connection `i` has sent.
+priv fn serve_one(mut l: Loop, i: u64, mut e: Engine, now: Now) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if l.conns[i].web {
+        let page = web_answer(l.conns[i].inbox, l, e, now)
+        if page is .Some(text) {
+            l.conns[i].inbox.clear()
+            l.conns[i].out.push_str(text)
+        } else if l.conns[i].inbox.len() > 8192 { l.conns[i].broken = true }
+        return
+    }
+    if l.conns[i].upstream { l.heard_at = now.mono }
+    work(mut l.conns[i], i, mut e, now)
+}
+
+priv fn hang_up(mut l: Loop, i: u64, now: Now) needs { std.sys.Net, std.sys.Poll } {
+    if l.conns[i].upstream {
+        l.upstream = .None
+        l.dialing = false
+        l.dial_at = now.mono + REDIAL_MS / 4
+    }
+    l.open -= 1
     let fd = l.conns[i].fd
     std.sys.Poll.deregister(mut l.poll, fd) catch { std.sys.IoError { .. } => {} }
     close_socket(fd)
@@ -210,10 +405,13 @@ priv fn work(mut c: Conn, slot: u64, mut e: Engine, now: Now) needs { std.sys.Fs
     let inbox = std.mem.take(mut c.inbox)
     let at: u64 = 0
     while c.out.len() < OUT_MOST {
-        match bloodstream.frame_len(inbox, at, bloodstream.MAX_FRAME) {
+        let most = if c.upstream { bloodstream.MAX_FRAME * 2 } else if e.is_known(c) { bloodstream.MAX_FRAME } else { MAX_STRANGER }
+        match bloodstream.frame_len(inbox, at, most) {
             .Some(0) => break,
             .Some(n) => {
-                e.handle(mut c, slot, inbox.view_of()[at..at + n], now)
+                if c.upstream {
+                    if !e.hear(mut c, inbox.view_of()[at..at + n], now) { c.broken = true; break }
+                } else { e.handle(mut c, slot, inbox.view_of()[at..at + n], now) }
                 at += n
             },
             .None => { c.broken = true; break },
@@ -228,8 +426,8 @@ priv fn work(mut c: Conn, slot: u64, mut e: Engine, now: Now) needs { std.sys.Fs
 priv fn send(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let fd = std.os.from_raw(l.conns[i].fd)
     let full = false
-    while l.conns[i].sent < l.conns[i].out.len() {
-        match try std.sys.Net.send_from(fd, l.conns[i].out, l.conns[i].sent) {
+    while l.conns[i].sent < l.conns[i].safe {
+        match try std.sys.Net.send_vectored2(fd, l.conns[i].out.view_of()[l.conns[i].sent..l.conns[i].safe], "") {
             .Ok(n) => l.conns[i].sent += n,
             .Err(err) => {
                 if err.kind is .WouldBlock { full = true } else { l.conns[i].broken = true }
@@ -239,9 +437,12 @@ priv fn send(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
     }
     let raw = std.os.into_raw(move fd)
     l.conns[i].blocked = full
-    if !full {
+    if l.conns[i].sent == l.conns[i].out.len() {
         l.conns[i].out.clear()
         l.conns[i].sent = 0
+        l.conns[i].safe = 0
+        // One answer for each HTTP connection.
+        if l.conns[i].web { l.conns[i].broken = true }
     }
     if full != l.conns[i].draining {
         l.conns[i].draining = full

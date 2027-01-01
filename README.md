@@ -1,22 +1,24 @@
 # bloodstream
 
-Event streaming for agents, written in [Blood](https://github.com/anomalyco/blood). One small server keeps messages in durable, ordered logs, hands out work, and lets a run be replayed or forked from any step.
+[![ci](https://github.com/AbdelStark/bloodstream/actions/workflows/ci.yml/badge.svg)](https://github.com/AbdelStark/bloodstream/actions/workflows/ci.yml)
+[![nightly](https://github.com/AbdelStark/bloodstream/actions/workflows/nightly.yml/badge.svg)](https://github.com/AbdelStark/bloodstream/actions/workflows/nightly.yml)
 
-**Status: MVP, pre-alpha.** One server, no replication, no clustering, no TLS. The protocol and the file format can still change. Do not keep the only copy of anything in it.
+Event streaming for agents, written in [Blood](https://github.com/anomalyco/blood). One small program keeps messages in durable, ordered logs, hands out work, and lets a run be replayed or forked from any step.
 
 ```sh
-blood build --release bloodstream.cli.main -o bloodstream
-./bloodstream serve &
+bloodstream serve &
 
-./bloodstream create agents
-./bloodstream pub agents run.1.step "look up the invoice"     # {"seq":1,"repeated":false}
-./bloodstream pub agents run.1.step "send the wrong email"    # {"seq":2,"repeated":false}
+bloodstream create agents
+bloodstream pub agents run.1.step "look up the invoice"     # {"seq":1,"repeated":false}
+bloodstream pub agents run.1.step "send the wrong email"    # {"seq":2,"repeated":false}
 
 # Go back to step 1 and try something else. Nothing is copied.
-./bloodstream fork agents run.1.step run.2.step --at 1
-./bloodstream pub agents run.2.step "ask a person first"
-./bloodstream history agents run.2.step                       # messages 1 and 3
+bloodstream fork agents run.1.step run.2.step --at 1
+bloodstream pub agents run.2.step "ask a person first"
+bloodstream history agents run.2.step                       # messages 1 and 3
 ```
+
+**Status: 0.1, before its first users.** It has what a service needs: replication, permissions, limits, metrics, backup, and tests that kill it and damage its files. What it does not have is a history. Nobody has run it in production yet, and the compiler that builds it is a few weeks old. Start with data that you can lose, and [tell us](https://github.com/AbdelStark/bloodstream/issues) how it went.
 
 ## Why another one
 
@@ -25,11 +27,22 @@ Kafka and NATS JetStream move events between services. Agents need a few more th
 - **A run is a subject, and its history is cheap.** Every record links to the one before it on the same subject. Reading a run back costs as much as the run is long, however much else is in the stream.
 - **Fork from any step.** A fork is one small record that points into the history of another subject. Use it for retries, for searches over several plans, or to replay a failure.
 - **Steps are atomic.** An agent finishes a task and publishes the result in one commit. Both happen or neither does, also when the power goes out between them.
-- **A stalled worker cannot do harm.** Tasks are leased. Once the lease has gone to another worker, the old worker's commit is refused. Leases survive a restart of the server.
+- **A stalled worker cannot do harm.** Tasks are leased. Once the lease has gone to another worker, the old worker's commit is refused. Leases survive a restart and a failover.
 - **Retries are safe.** A message id makes a repeated publish a no-op, and `expect` refuses a write if somebody else wrote first.
 - **Agents can use it directly.** `bloodstream mcp` offers all of this as 11 tools over the Model Context Protocol.
 
-An answer means that the message is on the disk. Every publisher that arrives while the disk is busy shares the next flush, so safety costs little when it matters.
+An answer means that the message is on the disk, and with `--replicas 1` on the disk of a second server too. Every publisher that arrives while the disk is busy shares the next flush, so safety costs little when it matters.
+
+## Get it
+
+Archives for Linux (x86-64, static) and macOS (arm64), with checksums and build attestations, will be on the [releases page](https://github.com/AbdelStark/bloodstream/releases). From source you need Blood 0.0.27 and a C compiler:
+
+```sh
+blood pkg fetch
+blood build --release bloodstream.cli.main -o bloodstream
+```
+
+To run it as a service, with tokens, TLS, followers, backups and alerts, read [Running bloodstream](docs/operations.md).
 
 ## Use it from an agent
 
@@ -37,11 +50,9 @@ An answer means that the message is on the disk. Every publisher that arrives wh
 { "mcpServers": { "bloodstream": { "command": "bloodstream", "args": ["mcp"] } } }
 ```
 
-The tools are `streams`, `create_stream`, `create_queue`, `publish`, `read`, `history`, `fork`, `claim`, `complete`, `release` and `extend`. None of them deletes anything.
+The tools are `streams`, `create_stream`, `create_queue`, `publish`, `read`, `history`, `fork`, `claim`, `complete`, `release` and `extend`. None of them deletes anything. Give the agent a token that is good for its own streams only.
 
-## Use it from Python
-
-[clients/python/bloodstream.py](clients/python/bloodstream.py) is one file without dependencies.
+## Use it from code
 
 ```python
 import bloodstream
@@ -57,40 +68,45 @@ with bloodstream.connect() as s:
         s.publish("agents", "result.42", result, consumer="workers", done=[task])
 ```
 
-From Blood, use the package in [client/](client/client.blood). Other languages need about 200 lines: see [docs/protocol.md](docs/protocol.md).
+[Python](clients/python/README.md) is one file without dependencies. [TypeScript](clients/typescript/README.md) has any number of requests under way on one connection. [Blood](client/client.blood) has a package. Another language needs about 200 lines: the [protocol](docs/protocol.md) is one page. The [examples](examples/README.md) show a pool of workers, an agent that goes on after a crash, and a search over branches.
 
 ## Numbers
 
 Messages of 256 bytes, one stream, server and client on the same virtual machine with 4 vCPUs (Intel Xeon), ext4, median of 3 runs on 2027-01-01. In this table every answer waits for the disk.
 
-| | bloodstream | NATS JetStream 2.15.4 | Kafka 4.4.0 |
-|---|---:|---:|---:|
-| Publish, one message in each request | 2,160,000/s | 13,700/s | |
-| Publish, the client makes batches | 2,780,000/s | | 810,000/s |
-| One publish at a time, p50 | 100 µs | 173 µs | |
+| | bloodstream | with one follower | NATS JetStream 2.15.4 | Kafka 4.4.0 |
+|---|---:|---:|---:|---:|
+| Publish, one message in each request | 2,060,000/s | 973,000/s | 13,700/s | |
+| Publish, the client makes batches | 2,700,000/s | 1,290,000/s | | 810,000/s |
+| One publish at a time, p50 | 97 µs | 231 µs | 173 µs | |
 
-The disk of this machine answers a flush in less than 0.1 ms. Many disks need far longer, and then every system in the table is slower. The clients differ, NATS and Kafka flush less often by default, and both replicate, which bloodstream does not. [docs/benchmarks.md](docs/benchmarks.md) has the commands, the results without flushing, and what the comparison leaves out.
+The disk of this machine answers a flush in less than 0.1 ms. Many disks need far longer, and then every system in the table is slower. The follower ran on the same machine, so no network is in its numbers. The clients differ, and NATS and Kafka flush less often by default because they count on replication, with which they were not measured. [docs/benchmarks.md](docs/benchmarks.md) has the commands, the results without flushing, and what the comparison leaves out.
 
 ## How it is checked
 
 - Unit and property tests for the format, the subjects and the state of the work queues.
-- Crash tests on a simulated disk: the power is cut at chosen points and at random, writes are lost or torn, and the log must come back with everything that was acknowledged and no half batch.
-- `tools/mutants.sh` breaks the server on purpose, for example by skipping the flush, and fails if the crash tests do not notice.
-- End to end tests through the Python client, which shares no code with the server. One of them kills the server 12 times while 4 writers and 2 workers are busy, and checks that no acknowledged message is lost and no result appears twice.
+- Crash tests on a simulated disk, for a primary and for a follower: the power is cut at random points, writes are lost or torn, and the log must come back with everything that was confirmed and no half batch.
+- `tools/mutants.sh` breaks the server in 7 ways, for example by skipping the flush, and fails if the crash tests do not notice.
+- End to end tests through the Python client, which shares no code with the server. They kill the server under load, and kill primaries and promote followers, and check that no confirmed message is lost and no result appears twice.
+- Fuzzing of a running server with damaged requests, damaged files, and damaged answers from a primary.
+- Every night all of this runs for longer and with other random numbers.
 
 That is testing, not proof. `kill -9` and a simulated disk are not a real power failure either.
 
 ## Limits
 
-- One server and one thread. If the machine is gone, so is the data.
-- The heads of all subjects and the recent message ids are kept in memory.
-- The token is a single shared secret, sent in the clear. Listen on localhost or a private network.
-- Linux on x86-64 is the only tested platform.
+- Failover is a command. A person or an orchestrator decides when a primary is gone.
+- One thread does the work of all streams, and a stream lives on one server and its copies. There are no partitions.
+- The heads of all subjects and the recent message ids are kept in memory, about 115 bytes for each.
+- No TLS in the server itself. There is a [tested setup](docs/operations.md#tls) with HAProxy.
+- Linux on x86-64 and macOS on arm64.
 - At most 8 MiB in one message, 16 MiB in one request.
+
+The [roadmap](ROADMAP.md) says what is next.
 
 ## Documents
 
-[Design](docs/design.md) · [Protocol](docs/protocol.md) · [Benchmarks](docs/benchmarks.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Operations](docs/operations.md) · [Design](docs/design.md) · [Protocol](docs/protocol.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License
 
