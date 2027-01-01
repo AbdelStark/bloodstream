@@ -7,5 +7,7 @@ Package {
         Dep { name: "bloodstream", source: .Path { path: "../core" } }
         Dep { name: "bloodstream_client", source: .Path { path: "../client" }, caps: [.Net] }
         Dep { name: "bloodstream_server", source: .Path { path: "../server" }, caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Process] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
     ]
 }

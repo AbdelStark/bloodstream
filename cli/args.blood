@@ -27,6 +27,8 @@ pub enum Command {
     Pull(Pull)
     /// Finish, give back or keep a message from a work queue.
     Settle(SettleArgs)
+    /// Serve the Model Context Protocol on standard input and output, for agents.
+    Mcp(Mcp)
     /// Measure a running server.
     Bench(Bench)
 }
@@ -189,6 +191,11 @@ pub struct SettleArgs {
     pub lease: Vec<str>
     @cli.Command(help: "delay of the retry, or new length of the lease", default: "0")
     pub ms: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Mcp {
     pub remote: Remote
 }
 

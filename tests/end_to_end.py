@@ -3,6 +3,7 @@
     python3 tests/end_to_end.py path/to/bloodstream [test name ...]
 """
 
+import json
 import os
 import random
 import resource
@@ -34,7 +35,7 @@ class Server:
             resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
 
         self.process = subprocess.Popen(
-            [PROGRAM, "serve", "--dir", self.dir.name, "--listen", "127.0.0.1:0", *self.args],
+            [PROGRAM, "serve", "--dir", self.dir.name, *(self.args if "--listen" in self.args else ("--listen", "127.0.0.1:0", *self.args))],
             stderr=subprocess.PIPE, text=True, env={**os.environ, **(self.env or {})},
             preexec_fn=limit if file_limit else None,
         )
@@ -327,6 +328,96 @@ def test_only_one_server():
     with Server() as s:
         other = subprocess.run([PROGRAM, "serve", "--dir", s.dir.name, "--listen", "127.0.0.1:0"], capture_output=True, text=True, timeout=10)
         assert other.returncode == 1 and "in use" in other.stderr
+
+
+def test_commands():
+    with Server() as s:
+        def run(*args, stdin=None, code=0):
+            p = subprocess.run([PROGRAM, *args, "--server", f"127.0.0.1:{s.port}"], input=stdin, capture_output=True, text=True, timeout=10)
+            assert p.returncode == code, (args, p.returncode, p.stderr)
+            return [json.loads(x) for x in p.stdout.splitlines()] if code == 0 else p.stderr
+
+        run("create", "a")
+        run("pub", "a", "run.1", "one")
+        assert run("pub", "a", "run.1", stdin="two\nlines", code=0)[0]["seq"] == 2
+        assert run("pub", "a", "task.1", "--lines", stdin="\n".join(map(str, range(2500))))[0] == {"messages": 2500, "last": 2502}
+        assert [m["data"] for m in run("sub", "a", "-n", "2")] == ["one", "two\nlines"]
+        assert len(run("sub", "a", "-f", "task.>")) == 2500
+        run("fork", "a", "run.1", "run.2", "--at", "1")
+        assert [m["data"] for m in run("history", "a", "run.2")] == ["one"]
+        assert len(run("history", "a", "task.1")) == 2500
+        run("consumer", "a", "w", "-f", "task.*")
+        m = run("pull", "a", "w")[0]
+        assert m["data"] == "0" and m["attempt"] == 1
+        run("pub", "a", "result.1", "r", "--consumer", "w", "--done", m["lease"])
+        assert run("settle", "a", "w", "done", m["lease"])[0]["result"] == "gone"
+        assert "conflict" in run("pub", "a", "run.1", "x", "--expect", "1", code=1)
+        assert "--yes" in run("delete", "a", code=1)
+        run("delete", "a", "--yes")
+        assert run("info")[0]["streams"] == []
+        out = subprocess.run([PROGRAM, "bench", "-n", "20000", "--server", f"127.0.0.1:{s.port}"], capture_output=True, text=True, timeout=30)
+        assert out.returncode == 0 and out.stdout.count("messages/s") == 3, out
+
+
+def test_agent_tools():
+    with Server() as s:
+        p = subprocess.Popen([PROGRAM, "mcp", "--server", f"127.0.0.1:{s.port}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        n = 0
+
+        def ask(method, **params):
+            nonlocal n
+            n += 1
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) + "\n")
+            p.stdin.flush()
+            answer = json.loads(p.stdout.readline())
+            assert answer["id"] == n, answer
+            return answer["result"]
+
+        def call(tool, fails=False, **args):
+            r = ask("tools/call", name=tool, arguments=args)
+            assert bool(r.get("isError")) == fails, r
+            text = r["content"][0]["text"]
+            return text if fails else [json.loads(x) for x in text.splitlines()]
+
+        hello = ask("initialize", protocolVersion="2025-11-25", capabilities={}, clientInfo={"name": "test", "version": "0"})
+        assert hello["serverInfo"]["name"] == "bloodstream" and "fork" in hello["instructions"]
+        p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        names = {t["name"] for t in ask("tools/list")["tools"]}
+        assert names == {"streams", "create_stream", "create_queue", "publish", "read", "history", "fork", "claim", "complete", "release", "extend"}
+        call("create_stream", stream="a")
+        for i in range(5):
+            call("publish", stream="a", subject="run.1", text=f"step {i}")
+        assert call("publish", stream="a", subject="run.1", text="x", expect=5)[0]["seq"] == 6
+        assert "conflict" in call("publish", fails=True, stream="a", subject="run.1", text="x", expect=5)
+        assert call("fork", stream="a", **{"from": "run.1", "to": "run.2", "at": 3}) == [{"at": 3}]
+        h = call("history", stream="a", subject="run.2", limit=2)
+        assert [m["data"] for m in h[1:]] == ["step 1", "step 2"]
+        assert [m["data"] for m in call("history", stream="a", subject="run.2", before=h[0]["before"])[1:]] == ["step 0"]
+        r = call("read", stream="a", limit=4)
+        assert r[0]["next"] == 5 and len(r) == 5
+        call("create_queue", stream="a", queue="q", filter="task.>", lease_ms=60000)
+        for i in range(3):
+            call("publish", stream="a", subject="task.x", text=f"do {i}")
+        one, two, three = call("claim", stream="a", queue="q", max=3)[1:]
+        done = call("complete", stream="a", queue="q", lease=one["lease"], subject="result.x", text="42")
+        assert done[0]["repeated"] is False
+        assert call("complete", stream="a", queue="q", lease=one["lease"], subject="result.x", text="42")[0] == {"seq": done[0]["seq"], "repeated": True}
+        call("extend", stream="a", queue="q", lease=two["lease"], ms=90000)
+        call("release", stream="a", queue="q", lease=two["lease"])
+        assert call("claim", stream="a", queue="q")[1]["attempt"] == 2
+        call("complete", stream="a", queue="q", lease=three["lease"])
+        assert "not claimed" in call("complete", fails=True, stream="a", queue="q", lease=three["lease"])
+        assert "bad request" in call("publish", fails=True, stream="a", subject="a b", text="")
+        assert "bad request" in call("read", fails=True, stream="a", form=3)
+        s.stop()
+        port = s.port
+        s.args = ("--listen", f"127.0.0.1:{port}")
+        s.start()
+        assert "connection lost" in call("streams", fails=True)
+        assert call("streams")[0]["streams"][0]["last_seq"] == done[0]["seq"]
+        p.stdin.close()
+        assert p.wait(5) == 0
+        p.stdout.close()
 
 
 def test_kill():

@@ -1,0 +1,218 @@
+/// The tools that an agent gets through the Model Context Protocol.
+///
+/// There is no tool that deletes anything. Results are the same JSON lines that the commands print.
+namespace bloodstream.cli
+
+priv const GUIDE: str = "bloodstream keeps messages in durable, ordered streams. Every message has a subject such as run.42.step. Use one subject for each run: `history` reads it back and `fork` continues it from any earlier message under a new subject. To share work, `claim` tasks from a queue, and end each one with `complete`, which can publish the result in the same atomic step. A claim ends at its deadline and another worker then gets the task: call `extend` during long work."
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NoArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StreamArgs { stream: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct QueueArgs { stream: str, queue: str, filter: str = ">", lease_ms: u64 = 300_000, max_attempts: u64 = 5 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PublishArgs { stream: str, subject: str, text: str, id: str = "", expect: Option<u64> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReadArgs { stream: str, filter: str = ">", from: u64 = 1, limit: u64 = 50, wait_ms: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecallArgs { stream: str, subject: str, limit: u64 = 50, before: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ForkArgs { stream: str, from: str, to: str, at: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ClaimArgs { stream: str, queue: str, max: u64 = 1, wait_ms: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CompleteArgs { stream: str, queue: str, lease: str, subject: str = "", text: str = "", id: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseArgs { stream: str, queue: str, lease: str, ms: u64 = 0 }
+
+/// Longest wait of one call. Agents and their hosts give up on calls that take much longer.
+priv const MAX_WAIT_MS: u64 = 25_000
+/// About how many bytes of messages one call returns, so that it fits an agent's context.
+priv const MAX_TEXT: u64 = 65_536
+
+priv fn tool(name: str, title: str, about: str, properties: str, required: str, reads: bool) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required],\"additionalProperties\":false}")?
+    mcp.Tool.new(name.clone(), about.clone(), move schema)
+        .with_title(title.clone())
+        .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(reads), destructive_hint: .Some(false), open_world_hint: .Some(false) })
+}
+
+priv fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let stream = r#""stream":{"type":"string","description":"Name of the stream"}"#
+    let queue = r#""queue":{"type":"string","description":"Name of the work queue"}"#
+    let lease = r#""lease":{"type":"string","description":"The lease that claim returned with the task"}"#
+    let text = r#""text":{"type":"string","description":"Payload of the message"}"#
+    let id = r#""id":{"type":"string","description":"Message id. Publishing the same id again has no effect, so a retry is safe"}"#
+    let limit = r#""limit":{"type":"integer","minimum":1,"description":"Most messages to return, 50 by default"}"#
+    let wait = r#""wait_ms":{"type":"integer","minimum":0,"description":"How long to wait if there is nothing yet, at most 25000"}"#
+    [
+        tool("streams", "List streams", "Lists the streams of the server with their queues and sizes.", "", "", true)?,
+        tool("create_stream", "Create stream", "Creates an empty stream.", stream, "\"stream\"", false)?,
+        tool("create_queue", "Create work queue", "Creates a work queue over the messages of a stream, beginning with the oldest. A task that fails max_attempts times goes to the subject $$dead.<queue>.<subject>.",
+            "$stream,$queue,\"filter\":{\"type\":\"string\",\"description\":\"Subjects to hand out: * matches one token, > the rest, as in tasks.>\"},\"lease_ms\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Time a worker has for a task, 300000 by default\"},\"max_attempts\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"5 by default, 0 for no limit\"}", "\"stream\",\"queue\"", false)?,
+        tool("publish", "Publish", "Appends one message to a stream and returns its number once it is stored.",
+            "$stream,\"subject\":{\"type\":\"string\",\"description\":\"Tokens joined by dots, such as run.42.step\"},$text,$id,\"expect\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Publish only if the newest message of the subject has this number, 0 for a new subject\"}", "\"stream\",\"subject\",\"text\"", false)?,
+        tool("read", "Read stream", "Reads messages in order. Call it again with from set to the returned next.",
+            "$stream,\"filter\":{\"type\":\"string\",\"description\":\"Subjects to return: * matches one token, > the rest\"},\"from\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of the first message, 1 by default\"},$limit,$wait", "\"stream\"", true)?,
+        tool("history", "Read one subject", "Returns the newest messages of one subject, oldest first, through all the forks it came from. For older ones call it again with before set to the returned value.",
+            "$stream,\"subject\":{\"type\":\"string\"},$limit,\"before\":{\"type\":\"integer\",\"minimum\":0}", "\"stream\",\"subject\"", true)?,
+        tool("fork", "Fork a history", "Starts a new subject whose history is that of another one up to a message. Use it to try another way from an earlier step. Nothing is copied or changed.",
+            "$stream,\"from\":{\"type\":\"string\",\"description\":\"Subject to start from\"},\"to\":{\"type\":\"string\",\"description\":\"The new subject\"},\"at\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Number of the last message to keep, 0 for the newest\"}", "\"stream\",\"from\",\"to\"", false)?,
+        tool("claim", "Claim tasks", "Takes tasks from a work queue. Nobody else gets them until the deadline.",
+            "$stream,$queue,\"max\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Most tasks to take, 1 by default\"},$wait", "\"stream\",\"queue\"", false)?,
+        tool("complete", "Complete a task", "Ends a claimed task. With a subject it also publishes the result, and both happen or neither does. It fails without any effect if the claim ran out and another worker has the task. If the answer says repeated, a result of this task was stored before, and this one was not.",
+            "$stream,$queue,$lease,\"subject\":{\"type\":\"string\",\"description\":\"Subject of the result\"},$text,$id", "\"stream\",\"queue\",\"lease\"", false)?,
+        tool("release", "Give a task back", "Gives a claimed task back, so that it is handed out again after ms milliseconds.",
+            "$stream,$queue,$lease,\"ms\":{\"type\":\"integer\",\"minimum\":0}", "\"stream\",\"queue\",\"lease\"", false)?,
+        tool("extend", "Keep a task longer", "Keeps a claimed task for ms milliseconds from now.",
+            "$stream,$queue,$lease,\"ms\":{\"type\":\"integer\",\"minimum\":1}", "\"stream\",\"queue\",\"lease\",\"ms\"", false)?,
+    ]
+}
+
+/// Answers an agent until it closes standard input.
+priv fn agent_tools(remote: Remote) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+    // A wrong address or token should show at the start, not in the first call.
+    let c = dial(remote)?
+    try {
+        let catalog = mcp.Catalog.new(tools: tools()?)?
+        let session = mcp.Session.new(mcp.Session.Config { instructions: .Some(GUIDE), ..mcp.Session.Config.new("bloodstream", "0.1.0") }, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            let .CallTool(call) = move event else { continue }
+            let result = match try answer_call(mut c, call) {
+                .Err(.Lost { why }) => {
+                    // The server may have restarted. The next call gets a new connection, this one gets the truth.
+                    let again: Option<bloodstream.client.Client> = try dial(remote)
+                    if move again is .Some(fresh) { std.mem.replace(mut c, move fresh).close() }
+                    mcp.Tool.Result.error("connection lost: $why. It is not known whether the call took effect. Check before you repeat it, or repeat it with the same id.")
+                },
+                .Err(f) => mcp.Tool.Result.error(f.text()),
+                .Ok(text) => mcp.Tool.Result.text(text),
+            }
+            let _ = session.reply_tool(call.id, move result)
+        }
+    } catch {
+        mcp.Error { message, .. } => fail Problem { text: message },
+        mcp.stdio.Error { message, .. } => fail Problem { text: message },
+    }
+}
+
+priv fn answer_call(mut c: bloodstream.client.Client, call: mcp.Tool.Call) -> str needs { std.sys.Net } fails { bloodstream.client.Failure } {
+    try {
+        call_tool(mut c, call)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => fail unusable(std.json.Bad { at, field, expected, found }.format()),
+        Problem { text } => fail unusable(text),
+        f => fail f,
+    }
+}
+
+priv fn unusable(what: str) -> bloodstream.client.Failure { .Refused { code: .BadRequest, detail: what.clone() } }
+
+priv fn call_tool(mut c: bloodstream.client.Client, call: mcp.Tool.Call) -> str needs { std.sys.Net } fails { bloodstream.client.Failure, std.json.Bad, Problem } {
+    match call.name {
+        "streams" => { let _ = call.decode<NoArgs>()?; c.info("")? },
+        "create_stream" => {
+            let a = call.decode<StreamArgs>()?
+            c.create_stream(a.stream, bloodstream.StreamConfig {})?
+            "{\"created\":true}"
+        },
+        "create_queue" => {
+            let a = call.decode<QueueArgs>()?
+            c.create_consumer(a.stream, a.queue, filter: a.filter.clone(), lease_ms: a.lease_ms, max_deliver: a.max_attempts)?
+            "{\"created\":true}"
+        },
+        "publish" => {
+            let a = call.decode<PublishArgs>()?
+            let d = bloodstream.client.Draft { subject: a.subject.clone(), id: a.id.clone(), payload: std.bytes.of_str(a.text) }
+            receipt(c.publish(a.stream, [d], bloodstream.client.Terms { expect_subject: a.expect })?)
+        },
+        "read" => {
+            let a = call.decode<ReadArgs>()?
+            let f = c.fetch(a.stream, .At(std.num.max(a.from, 1)), filter: a.filter.clone(), max_bytes: MAX_TEXT, wait_ms: std.num.min(a.wait_ms, MAX_WAIT_MS))?
+            let n = std.num.min(f.messages.len(), std.num.max(a.limit, 1))
+            let next = if n < f.messages.len() { f.messages.record(n).seq } else { f.next }
+            "{\"next\":$next,\"last\":${f.last}}\n${lines(f.messages, n)}"
+        },
+        "history" => {
+            let a = call.decode<RecallArgs>()?
+            let h = c.history(a.stream, a.subject, limit: std.num.max(a.limit, 1), before: a.before, max_bytes: MAX_TEXT)?
+            "{\"before\":${h.before},\"truncated\":${h.truncated}}\n${lines(h.messages, h.messages.len())}"
+        },
+        "fork" => {
+            let a = call.decode<ForkArgs>()?
+            "{\"at\":${c.fork(a.stream, a.from, a.to, a.at)?}}"
+        },
+        "claim" => {
+            let a = call.decode<ClaimArgs>()?
+            let w = c.pull(a.stream, a.queue, max: std.num.clamp(a.max, 1, 100), wait_ms: std.num.min(a.wait_ms, MAX_WAIT_MS), max_bytes: MAX_TEXT)?
+            let text = "{\"tasks\":${w.messages.len()},\"deadline_ms\":${w.deadline_ms}}\n"
+            for i in 0..w.messages.len() {
+                text.push(line(w.messages, i, w.lease, w.attempts[i].to_u64()))
+                text.push("\n")
+            }
+            text
+        },
+        "complete" => {
+            let a = call.decode<CompleteArgs>()?
+            let l = lease_of(a.lease)?
+            if a.subject.is_empty() {
+                if !a.text.is_empty() { fail problem("text needs a subject") }
+                verdict(c.settle(a.stream, a.queue, .Done, [l])?)?
+            } else {
+                // Without an id of its own, the result gets one from the task, so that a repeated call is harmless.
+                let id = if a.id.is_empty() { "done-${a.queue}-${l.seq}" } else { a.id.clone() }
+                let d = bloodstream.client.Draft { subject: a.subject.clone(), id, payload: std.bytes.of_str(a.text) }
+                receipt(c.publish(a.stream, [d], bloodstream.client.Terms { consumer: a.queue.clone(), leases: [l] })?)
+            }
+        },
+        "release" => {
+            let a = call.decode<LeaseArgs>()?
+            verdict(c.settle(a.stream, a.queue, .Retry(a.ms), [lease_of(a.lease)?])?)?
+        },
+        "extend" => {
+            let a = call.decode<LeaseArgs>()?
+            verdict(c.settle(a.stream, a.queue, .Extend(a.ms), [lease_of(a.lease)?])?)?
+        },
+        _ => fail Problem { text: "there is no tool ${call.name}" },
+    }
+}
+
+priv fn receipt(r: bloodstream.client.Receipt) -> str {
+    "{\"seq\":${if r.repeated > 0 { r.seqs[0] } else { r.last }},\"repeated\":${r.repeated > 0}}"
+}
+
+priv fn verdict(v: Vec<bloodstream.client.Verdict>) -> str fails { Problem } {
+    match v[0] {
+        .Held => "{\"result\":\"ok\"}",
+        .Lost => fail problem("the claim ran out and another worker has the task"),
+        .Gone => fail problem("this task is not claimed: it was completed or given back already"),
+    }
+}
+
+/// The first `n` messages, one on each line.
+priv fn lines(m: bloodstream.client.Messages, n: u64) -> str {
+    let text = ""
+    for i in 0..n { text.push(line(m, i)); text.push("\n") }
+    text
+}

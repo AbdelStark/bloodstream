@@ -66,6 +66,7 @@ priv fn dispatch(move command: Command)
             }
         },
         .Settle(a) => settle(a)?,
+        .Mcp(a) => agent_tools(a.remote)?,
         .Bench(a) => bench(a)?,
     }
 }
