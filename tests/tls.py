@@ -56,7 +56,11 @@ with tempfile.TemporaryDirectory() as d, Server() as s, s.client() as c:
         except bs.Lost:
             pass
         with Server("--follow", f"127.0.0.1:{inside}") as t:
-            until(lambda: [m.payload for m in everything(t.client())] == [b"secret"], "the follower")
+            try:
+                until(lambda: [m.payload for m in everything(t.client())] == [b"secret"], "the follower")
+            except AssertionError:
+                print("".join(t.log))
+                raise
     finally:
         proxy.send_signal(signal.SIGTERM)
         proxy.wait(10)
