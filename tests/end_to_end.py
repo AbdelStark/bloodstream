@@ -249,7 +249,7 @@ def test_slow_reader():
         for _ in range(20):
             c.publish("a", "t", b"x")
         assert time.monotonic() - began < 1
-        memory = int(next(x for x in open(f"/proc/{s.process.pid}/status") if x.startswith("VmRSS")).split()[1])
+        memory = s.memory()
         assert memory < 300_000, f"{memory} KiB"
         # It still gets every answer once it reads.
         got = raw.makefile("rb")

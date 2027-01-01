@@ -91,11 +91,6 @@ def bend(rng, b):
     return bytes(b)
 
 
-def memory(s):
-    with open(f"/proc/{s.process.pid}/status") as f:
-        return next(int(x.split()[1]) for x in f if x.startswith("VmRSS:"))
-
-
 def alive(s, what):
     assert s.process.poll() is None, f"the server died with {s.process.returncode} after {what}:\n{''.join(s.log[-20:])}"
 
@@ -128,7 +123,7 @@ def damaged_requests(rng, end):
                 seq = good.publish("calm", "x", b"still here")
                 assert good.fetch("calm", seq).messages[0].payload == b"still here"
             alive(s, sent)
-        assert memory(s) < 1_000_000, f"{memory(s)} kB"
+        assert s.memory() < 1_000_000, f"{s.memory()} kB"
         # What the noise wrote must be a log that can be opened.
         s.stop()
         s.start()

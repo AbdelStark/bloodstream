@@ -20,9 +20,7 @@ SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 32)
 
 
 def resources(s):
-    with open(f"/proc/{s.process.pid}/status") as f:
-        kb = next(int(x.split()[1]) for x in f if x.startswith("VmRSS:"))
-    return kb, len(os.listdir(f"/proc/{s.process.pid}/fd"))
+    return s.memory(), len(os.listdir(f"/proc/{s.process.pid}/fd"))
 
 
 def steady(s, stop, out):

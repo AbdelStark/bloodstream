@@ -54,6 +54,10 @@ class Server:
     def client(self, **more):
         return bs.connect(port=self.port, **more)
 
+    def memory(self):
+        """Resident memory in kB."""
+        return int(subprocess.run(["ps", "-o", "rss=", "-p", str(self.process.pid)], capture_output=True, text=True, check=True).stdout)
+
     def stop(self, sig=signal.SIGTERM):
         self.process.send_signal(sig)
         self.process.wait(10)
