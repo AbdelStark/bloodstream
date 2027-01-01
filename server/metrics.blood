@@ -1,0 +1,124 @@
+/// `GET /metrics` in the text format of Prometheus, `/healthz` and `/readyz`.
+namespace bloodstream.server
+
+/// Counts of durations in buckets.
+pub struct Histogram {
+    counts: Vec<u64>
+    sum_us: u64
+    total: u64
+}
+
+priv const BUCKETS_US: [u64; 10] = [50, 100, 250, 500, 1000, 2500, 5000, 10_000, 100_000, 1_000_000]
+
+pub fn Histogram.new() -> Histogram { Histogram { counts: Vec.filled(BUCKETS_US.len(), 0u64), sum_us: 0, total: 0 } }
+
+pub fn Histogram.add(mut h: Histogram, us: u64) {
+    for i in 0..BUCKETS_US.len() { if us <= BUCKETS_US[i] { h.counts[i] += 1; break } }
+    h.sum_us += us
+    h.total += 1
+}
+
+/// The answer to the HTTP request in `b`, or `None` if it has not arrived in full.
+priv fn web_answer(b: [u8], l: Loop, e: Engine, now: Now) -> Option<str> {
+    let text = std.text.from_utf8_lossy(b)
+    if !text.contains("\r\n\r\n") { return .None }
+    let words = text.split(" ")
+    if words.len() < 3 || words[0] != "GET" { return .Some(page("405 Method Not Allowed", "only GET\n")) }
+    match words[1] {
+        "/metrics" => .Some(page("200 OK", metrics(l, e, now))),
+        "/healthz" => .Some(page("200 OK", "ok\n")),
+        "/readyz" => {
+            let why = e.trouble(l.upstream is .Some(_) && !l.dialing, now)
+            .Some(if why.is_empty() { page("200 OK", "ready\n") } else { page("503 Service Unavailable", "$why\n") })
+        },
+        _ => .Some(page("404 Not Found", "try /metrics, /healthz or /readyz\n")),
+    }
+}
+
+priv fn page(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Why the server should not get traffic, or "".
+pub fn Engine.trouble(e: Engine, connected: bool, now: Now) -> str {
+    for t in e.topics {
+        if t.stream.failed { return "stream ${t.stream.name} is closed after a disk error" }
+        if e.replicas > 0 {
+            let fresh: u64 = 0
+            for a in t.acks { if a.heard + 10_000 > now.mono { fresh += 1 } }
+            if fresh < e.replicas { return "stream ${t.stream.name} waits for followers: $fresh of ${e.replicas}" }
+        }
+    }
+    if e.source is .Some(s) {
+        if !connected { return "no connection to the primary" }
+        if s.version == 0 { return "the copy has not begun" }
+        for k in s.copies { if k.stuck { return "stream ${k.name} is not copied any more" } }
+    }
+    ""
+}
+
+priv fn family(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP bloodstream_$name $help\n# TYPE bloodstream_$name $kind\n")
+}
+
+priv fn single(mut out: str, name: str, kind: str, help: str, value: u64) {
+    family(mut out, name, kind, help)
+    out.push("bloodstream_$name $value\n")
+}
+
+/// Microseconds as seconds.
+priv fn seconds(us: u64) -> str {
+    let rest = "${1_000_000 + us % 1_000_000}"
+    let digits: view str = rest[1..7]
+    "${us / 1_000_000}.$digits"
+}
+
+priv fn metrics(l: Loop, e: Engine, now: Now) -> str {
+    let out = ""
+    family(mut out, "info", "gauge", "Version and role.")
+    let role = if e.source is .Some(_) { "follower" } else { "primary" }
+    out.push("bloodstream_info{version=\"$VERSION\",role=\"$role\"} 1\n")
+    single(mut out, "connections", "gauge", "Open connections.", l.open)
+    single(mut out, "connections_rejected_total", "counter", "Connections above the limit.", l.rejected)
+    single(mut out, "requests_total", "counter", "Requests.", e.stats.requests)
+    single(mut out, "requests_refused_total", "counter", "Requests that were refused.", e.stats.refused)
+    single(mut out, "requests_denied_total", "counter", "Requests that were refused for lack of permission.", e.stats.denied)
+    single(mut out, "messages_published_total", "counter", "Messages stored.", e.stats.published)
+    single(mut out, "messages_delivered_total", "counter", "Messages handed to workers, each attempt counted.", e.stats.delivered)
+    if e.source is .Some(_) { single(mut out, "primary_connected", "gauge", "1 if there is a connection to the primary.", if l.upstream is .Some(_) && !l.dialing { 1 } else { 0 }) }
+
+    family(mut out, "round_seconds", "histogram", "Time for one round of the loop: read, commit, answer.")
+    let sum: u64 = 0
+    for i in 0..BUCKETS_US.len() {
+        sum += l.rounds.counts[i]
+        out.push("bloodstream_round_seconds_bucket{le=\"${seconds(BUCKETS_US[i])}\"} $sum\n")
+    }
+    out.push("bloodstream_round_seconds_bucket{le=\"+Inf\"} ${l.rounds.total}\nbloodstream_round_seconds_sum ${seconds(l.rounds.sum_us)}\nbloodstream_round_seconds_count ${l.rounds.total}\n")
+
+    // Names of streams and consumers need no escaping: letters, digits, _ and - only.
+    family(mut out, "stream_last_seq", "gauge", "Number of the newest message that readers see.")
+    for t in e.topics { out.push("bloodstream_stream_last_seq{stream=\"${t.stream.name}\"} ${t.stream.seen.seq}\n") }
+    family(mut out, "stream_bytes", "gauge", "Size of the log on the disk.")
+    for t in e.topics { out.push("bloodstream_stream_bytes{stream=\"${t.stream.name}\"} ${t.stream.bytes()}\n") }
+    family(mut out, "stream_subjects", "gauge", "Subjects kept in memory.")
+    for t in e.topics { out.push("bloodstream_stream_subjects{stream=\"${t.stream.name}\"} ${t.stream.subjects.len()}\n") }
+    family(mut out, "stream_failed", "gauge", "1 if the stream is closed after a disk error.")
+    for t in e.topics { out.push("bloodstream_stream_failed{stream=\"${t.stream.name}\"} ${if t.stream.failed { 1u64 } else { 0u64 }}\n") }
+    family(mut out, "consumer_pending", "gauge", "Messages that workers hold.")
+    for t in e.topics {
+        t.stream.consumers.for_each { n, c => out.push("bloodstream_consumer_pending{stream=\"${t.stream.name}\",consumer=\"$n\"} ${c.pending.len()}\n") }
+    }
+    family(mut out, "consumer_waiting", "gauge", "Messages that the consumer has not looked at, of any subject.")
+    for t in e.topics {
+        t.stream.consumers.for_each { n, c => out.push("bloodstream_consumer_waiting{stream=\"${t.stream.name}\",consumer=\"$n\"} ${(t.stream.seen.seq + 1).saturating_sub(c.cursor)}\n") }
+    }
+    family(mut out, "follower_behind_bytes", "gauge", "Bytes of the log that a follower does not have.")
+    for t in e.topics {
+        for a in t.acks { out.push("bloodstream_follower_behind_bytes{stream=\"${t.stream.name}\",follower=\"${a.id}\"} ${t.stream.local_end().saturating_sub(a.addr)}\n") }
+    }
+    family(mut out, "follower_silent_seconds", "gauge", "Time since a follower last asked.")
+    for t in e.topics {
+        for a in t.acks { out.push("bloodstream_follower_silent_seconds{stream=\"${t.stream.name}\",follower=\"${a.id}\"} ${now.mono.saturating_sub(a.heard) / 1000}\n") }
+    }
+    out
+}

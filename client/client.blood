@@ -11,6 +11,8 @@ pub struct Client {
     priv out: std.bytes.Bytes
     priv inbox: std.bytes.Bytes
     priv corr: u32
+    /// Whether the server copies another one and takes no writes.
+    pub follower: bool
     /// Publish requests that were sent and not yet answered, oldest first.
     priv sent: std.VecDeque<u32>
     /// Answers that arrived while another one was awaited.
@@ -195,20 +197,50 @@ pub fn connect(address: std.sys.SocketAddr, token: str) -> Client needs { std.sy
         e => fail Failure.Lost { why: "${address.text()}: ${e.kind.message()}" }
     }
     let c = Client {
-        fd: std.os.into_raw(move fd), out: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), corr: 0,
+        fd: std.os.into_raw(move fd), out: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), corr: 0, follower: false,
         sent: std.VecDeque.new(), early: [],
     }
     let greeting = try {
         let at = c.begin(bloodstream.OP_HELLO)
         c.out.push_u16_le(bloodstream.PROTOCOL_VERSION)
         c.short(token)?
-        let _ = c.ask(at)?
+        let b = c.ask(at)?
+        c.follower = b.len() > 2 && b.byte(2) == bloodstream.ROLE_FOLLOWER
     }
     if greeting is .Err(f) {
         c.close()
         fail f
     }
     c
+}
+
+/// Connects to the primary among `addresses`, or to a follower if none of them is the primary.
+/// After `Failure.Lost` or a refusal with `Code.Follower`, call it again.
+pub fn connect_any(addresses: [std.sys.SocketAddr], token: str) -> Client needs { std.sys.Net } fails { Failure } {
+    let spare: Option<Client> = .None
+    let why = Failure.Lost { why: "no address" }
+    for a in addresses {
+        let got = try connect(a, token)
+        match move got {
+            .Ok(c) => {
+                if !c.follower {
+                    if std.mem.take(mut spare) is .Some(s) { s.close() }
+                    return c
+                }
+                if spare is .None { spare = .Some(c) } else { c.close() }
+            },
+            .Err(f) => why = f,
+        }
+    }
+    if move spare is .Some(s) { return s }
+    fail why
+}
+
+/// Makes the follower that this is connected to the primary. The old primary must be stopped first.
+pub fn Client.promote(mut c: Client) needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_PROMOTE)
+    let _ = c.ask(at)?
+    c.follower = false
 }
 
 /// Ends the connection.

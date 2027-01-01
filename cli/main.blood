@@ -23,7 +23,7 @@ pub fn main() -> u8 {
 }
 
 priv fn dispatch(move command: Command)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env }
     fails { Problem, bloodstream.client.Failure }
 {
     match move command {
@@ -68,11 +68,24 @@ priv fn dispatch(move command: Command)
         .Settle(a) => settle(a)?,
         .Mcp(a) => agent_tools(a.remote)?,
         .Bench(a) => bench(a)?,
+        .Promote(a) => { let c = dial(a.remote)?; c.promote()? },
+        .Token(a) => make_token(a)?,
+        .Verify(a) => check_files(a)?,
+        .Backup(a) => {
+            bloodstream.server.serve(bloodstream.server.Options {
+                dir: a.dir.clone(), address: std.sys.SocketAddr.parse("127.0.0.1:0") ?? fail problem("address"),
+                follow: a.remote.server.clone(), follow_token: token_of(a.remote.token), once: true,
+            }) catch {
+                bloodstream.server.Stopped { why } => fail Problem { text: why },
+                Problem { text } => fail Problem { text },
+            }
+            check_files(Verify { dir: a.dir.clone() })?
+        },
     }
 }
 
 priv fn run_server(a: Serve)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env }
     fails { Problem }
 {
     let sync: bloodstream.server.Sync = match a.sync {
@@ -81,22 +94,54 @@ priv fn run_server(a: Serve)
     }
     bloodstream.server.serve(bloodstream.server.Options {
         dir: a.dir.clone(), address: address_of(a.listen)?, sync, token: token_of(a.token),
+        token_file: a.tokens.clone(), follow: a.follow.clone(), follow_token: std.sys.Env.var("BLOODSTREAM_FOLLOW_TOKEN") ?? "",
+        replicas: a.replicas, max_connections: a.max_connections, once: false,
+        metrics: if a.metrics.is_empty() { .None } else { .Some(address_of(a.metrics)?) },
+        limits: bloodstream.server.Limits { max_streams: a.max_streams, max_bytes: a.max_bytes },
     }) catch {
         bloodstream.server.Stopped { why } => fail Problem { text: why },
         Problem { text } => fail Problem { text },
     }
 }
 
-priv fn address_of(s: str) -> std.sys.SocketAddr fails { Problem } {
-    std.sys.SocketAddr.parse(s) ?? fail problem("$s is not an address like 127.0.0.1:7433")
+/// An entry of the token file.
+@derive(std.Json)
+priv struct TokenEntry { name: str, sha256: str, role: str, streams: Vec<str> }
+
+priv fn make_token(a: TokenArgs) needs { std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let token = "bs_${std.enc.hex_str_in(std.sys.Random.bytes(32) catch { _ => fail problem("no random numbers") }, .Lower)}"
+    let entry = TokenEntry {
+        name: a.name.clone(), sha256: std.enc.hex_str_in(bloodstream.server.digest_of(token), .Lower), role: a.role.clone(), streams: a.stream.clone(),
+    }
+    let text = std.json.encode(entry)
+    let _ = bloodstream.server.read_grants("[$text]") catch { bloodstream.server.Damaged { what } => fail Problem { text: what } }
+    std.sys.Stdio.eprintln("Give this token to the client. It is not stored anywhere:")
+    let _ = print("$token\n")
+    std.sys.Stdio.eprintln("Add this entry to the JSON array in the file for --tokens, and send the server a SIGHUP:\n$text")
+}
+
+priv fn check_files(a: Verify) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let list = bloodstream.server.verify(a.dir) catch { std.sys.IoError { path, kind } => fail Problem { text: "$path: ${kind.message()}" } }
+    let bad: u64 = 0
+    for c in list {
+        bad += c.problems.len()
+        let _ = print("${std.json.encode(c)}\n")
+    }
+    if bad > 0 { fail problem("$bad problems") }
+}
+
+priv fn address_of(s: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Problem } {
+    bloodstream.resolve(s) ?? fail problem("$s is not an address like 127.0.0.1:7433")
 }
 
 priv fn token_of(given: str) -> str needs { std.sys.Env } {
     if given.is_empty() { std.sys.Env.var("BLOODSTREAM_TOKEN") ?? "" } else { given.clone() }
 }
 
-priv fn dial(r: Remote) -> bloodstream.client.Client needs { std.sys.Net, std.sys.Env } fails { Problem, bloodstream.client.Failure } {
-    bloodstream.client.connect(address_of(r.server)?, token_of(r.token))?
+priv fn dial(r: Remote) -> bloodstream.client.Client needs { std.sys.Net, std.sys.Dns, std.sys.Env } fails { Problem, bloodstream.client.Failure } {
+    let list: Vec<std.sys.SocketAddr> = []
+    for a in r.server.split(",") { list.push(address_of(a)?) }
+    bloodstream.client.connect_any(list, token_of(r.token))?
 }
 
 /// Writes to standard output. Answers whether anybody still reads it.
@@ -171,7 +216,7 @@ priv fn read_more(mut into: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
 /// Messages in one request of `pub --lines`.
 priv const LINES_AT_ONCE: u64 = 1000
 
-priv fn publish(a: Pub) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+priv fn publish(a: Pub) needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
     let terms = bloodstream.client.Terms { expect_subject: a.expect, consumer: a.consumer.clone(), leases: leases_of(a.done)? }
     if a.consumer.is_empty() != a.done.is_empty() { fail problem("--consumer and --done go together") }
     if a.lines && (a.payload is .Some(_) || a.expect is .Some(_) || !a.id.is_empty() || !a.done.is_empty()) {
@@ -211,7 +256,7 @@ priv fn publish(a: Pub) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails 
     }
 }
 
-priv fn subscribe(a: Sub) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+priv fn subscribe(a: Sub) needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
     let start = start_of(a.from)?
     {
             let c = dial(a.remote)?
@@ -231,7 +276,7 @@ priv fn subscribe(a: Sub) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fail
     }
 }
 
-priv fn history(a: HistoryArgs) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+priv fn history(a: HistoryArgs) needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
     {
             let c = dial(a.remote)?
         let pages: Vec<bloodstream.client.Messages> = []
@@ -254,7 +299,7 @@ priv fn history(a: HistoryArgs) needs { std.sys.Net, std.sys.Env, std.sys.Stdio 
     }
 }
 
-priv fn settle(a: SettleArgs) needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
+priv fn settle(a: SettleArgs) needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio } fails { Problem, bloodstream.client.Failure } {
     let verb: bloodstream.client.Verb = match a.verb {
         "done" => .Done, "retry" => .Retry(a.ms), "extend" => .Extend(a.ms),
         _ => fail problem("say done, retry or extend"),

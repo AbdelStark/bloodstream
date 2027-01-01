@@ -111,7 +111,7 @@ pub fn Stream.fetch(mut s: Stream, place: Place, filter: [u8], max_bytes: u64, m
     if place.addr >= s.seen.addr { return place }
     if bloodstream.is_everything(filter) { return fetch_raw(mut s, place, max_bytes, mut out)? }
     let start = out.len()
-    walk(mut s, place, SCAN_BUDGET) { b, r, _a =>
+    walk(mut s, place, s.seen.addr, SCAN_BUDGET) { b, r, _a =>
         if r.kind == bloodstream.KIND_MESSAGE && bloodstream.matches(filter, r.subject(b)) {
             if out.len() > start && out.len() - start + r.len > max_bytes { false } else {
                 out.push_bytes(b[r.at..r.at + r.len])
@@ -127,7 +127,8 @@ pub const SCAN_BUDGET: u64 = 4_194_304
 priv fn fetch_raw(mut s: Stream, place: Place, max_bytes: u64, mut out: std.bytes.Bytes) -> Place needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
     let addr = skip_header(s, place.addr)
     let start = out.len()
-    let _ = read_log(mut s, addr, max_bytes, mut out)?
+    if addr >= s.seen.addr { return place }
+    let _ = read_log(mut s, addr, std.num.min(max_bytes, s.seen.addr - addr), mut out)?
     let seq = place.seq
     let at = start
     loop {
@@ -187,6 +188,14 @@ pub fn Stream.history(mut s: Stream, subject: [u8], before: u64, limit: u64, max
     if link == 0 {
         let .Some(h) = s.head(subject) else { fail refuse(.NotFound, "subject") }
         link = h.addr + 1
+        // Messages that readers may not see yet.
+        let head = std.bytes.Bytes.new()
+        while link > s.seen.addr {
+            head.clear()
+            if read_log(mut s, link - 1, bloodstream.HEADER_LEN, mut head)? < bloodstream.HEADER_LEN { break }
+            link = std.bytes.load_u64_le(head, 24)
+        }
+        if link == 0 { fail refuse(.NotFound, "subject") }
     }
     if link > s.seen.addr { fail refuse(.BadRequest, "position") }
     let first = s.first_addr()
@@ -327,7 +336,7 @@ pub fn Stream.pull(mut s: Stream, name: str, max: u64, max_bytes: u64, now_ms: u
         let fresh: u64 = 0
         let full = false
         let all = bloodstream.is_everything(filter)
-        let next = walk(mut s, place, SCAN_BUDGET) { b, r, a =>
+        let next = walk(mut s, place, s.seen.addr, SCAN_BUDGET) { b, r, a =>
             if r.kind != bloodstream.KIND_MESSAGE { true }
             else if (all && b[r.at + bloodstream.HEADER_LEN] != '$') || (!all && bloodstream.matches(filter, r.subject(b))) {
                 if fresh == room || (out.len() > start && out.len() - start + r.len > max_bytes) { full = true; false } else {

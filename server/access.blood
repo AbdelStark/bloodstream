@@ -1,0 +1,111 @@
+/// Who may do what. A server without tokens lets everybody in, one with tokens nobody else.
+///
+/// The server keeps only the SHA-256 of each token. Tokens are long random numbers, so a slow hash
+/// would add nothing.
+namespace bloodstream.server
+
+/// What a token allows. Admin includes write, and write includes read.
+@derive(Copy, Eq)
+pub enum Role {
+    /// Read messages and the state of streams.
+    Read
+    /// Publish, fork, and work with queues.
+    Write
+    /// Create and delete streams. Without a list of streams also replicate and promote.
+    Admin
+    /// Copy all streams, as a follower or a backup does, and read.
+    Replica
+}
+
+/// Whether `r` allows operation `op`.
+pub fn Role.allows(r: Role, op: u8) -> bool {
+    match op {
+        4 | 6 | 7 => true,
+        5 | 8 | 9 | 10 | 11 | 12 => r == .Write || r == .Admin,
+        13 | 14 => r == .Replica || r == .Admin,
+        2 | 3 | 15 => r == .Admin,
+        _ => false,
+    }
+}
+
+/// Whether operation `op` changes a stream.
+priv fn is_write(op: u8) -> bool { match op { 2 | 3 | 5 | 8 | 9 | 10 | 11 | 12 => true, _ => false } }
+
+/// One token.
+pub struct Grant {
+    /// For the log and the metrics.
+    pub name: str
+    priv digest: Vec<u8>
+    pub role: Role
+    /// The streams it is good for: names, or beginnings of names followed by `*`. Empty for all.
+    pub streams: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GrantFile {
+    name: str
+    sha256: str
+    role: str
+    streams: Vec<str> = []
+}
+
+/// The grants that `text` lists: a JSON array of `name`, `sha256`, `role` and optional `streams`.
+pub fn read_grants(text: str) -> Vec<Grant> fails { Damaged } {
+    let list: Vec<GrantFile> = std.json.decode(text) catch { bad => fail Damaged { what: "tokens: ${bad.format()}" } }
+    let out: Vec<Grant> = []
+    for g in list {
+        let role: Role = match g.role {
+            "read" => .Read, "write" => .Write, "admin" => .Admin, "replica" => .Replica,
+            _ => fail Damaged { what: "tokens: ${g.name}: the role is read, write, admin or replica" },
+        }
+        let digest = unhex(g.sha256) ?? []
+        if digest.len() != 32 { fail Damaged { what: "tokens: ${g.name}: sha256 must have 64 hexadecimal digits" } }
+        for p in g.streams {
+            let stem: view str = if p.ends_with("*") { p[0..p.len() - 1] } else { p }
+            if !stem.is_empty() && !bloodstream.is_name(stem) { fail Damaged { what: "tokens: ${g.name}: $p is not a stream name" } }
+        }
+        out.push(Grant { name: g.name.clone(), digest, role, streams: g.streams.clone() })
+    }
+    if out.len() == 0 { fail Damaged { what: "tokens: the list is empty, and nobody could connect" } }
+    out
+}
+
+priv fn unhex(s: str) -> Option<Vec<u8>> {
+    let b = std.bytes.of_str(s)
+    if b.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        out.push(std.enc.hex_nibble(b[i])? * 16 + std.enc.hex_nibble(b[i + 1])?)
+        i += 2
+    }
+    .Some(out)
+}
+
+/// A single token that allows everything.
+pub fn master_grant(token: str) -> Grant {
+    Grant { name: "token", digest: digest_of(token), role: .Admin, streams: [] }
+}
+
+/// The SHA-256 of a token.
+pub fn digest_of(token: str) -> Vec<u8> { std.crypto.sha256(std.bytes.of_str(token)).to_vec() }
+
+/// The place of the grant with this digest. Looks at all of them, whatever it finds.
+priv fn find_grant(grants: Vec<Grant>, digest: [u8]) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..grants.len() { if std.crypto.ct_eq(grants[i].digest, digest) { found = .Some(i) } }
+    found
+}
+
+/// Whether `g` is good for `stream`.
+pub fn Grant.covers(g: Grant, stream: str) -> bool {
+    if g.streams.is_empty() { return true }
+    for p in g.streams {
+        if p.ends_with("*") {
+            let stem: view str = p[0..p.len() - 1]
+            if stream.starts_with(stem) { return true }
+        } else if p == stream { return true }
+    }
+    false
+}

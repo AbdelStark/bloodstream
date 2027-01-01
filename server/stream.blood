@@ -61,8 +61,19 @@ pub struct Stream {
     /// Where each consumer's cursor is, if known.
     priv places: Map<str, Place>
     priv next_lease: u64
-    /// Readers may see records below this address and messages up to this number.
+    /// Readers may see records below this address and messages up to this number. It is the end of
+    /// the last commit, or, if `gated`, of the last one that enough followers have.
     pub seen: Place
+    /// Commits wait for `confirm` before anyone may see them.
+    pub gated: bool
+    /// The ends of the commits that wait, oldest first.
+    priv waiting: Vec<Place>
+    /// Everything below this address survives a loss of power.
+    pub flushed: u64
+    /// Tells this stream from an earlier one of the same name.
+    pub uid: str
+    /// Bytes that `open_stream` cut off the end, kept in a `.torn` file.
+    pub torn: u64
     pub sync: Sync
     /// Bytes were written that the disk has not confirmed.
     pub unsynced: bool
@@ -78,6 +89,11 @@ priv const CHUNK: u64 = 262_144
 /// Finished segments kept open for reading.
 priv const MAX_READERS: u64 = 8
 
+/// 32 random hexadecimal digits.
+pub fn new_uid() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    std.enc.hex_str_in(std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }, .Lower)
+}
+
 /// Creates the directory of a new stream and opens it. `stream.json` is written last: a directory
 /// without it is left over from a creation that did not finish, and is removed.
 pub fn create_stream(dir: str, name: str, config: bloodstream.StreamConfig, sync: Sync, now: u64) -> Stream
@@ -89,7 +105,7 @@ pub fn create_stream(dir: str, name: str, config: bloodstream.StreamConfig, sync
     push_segment_header(mut b, 0, 1, now)
     push_control(mut b, "", .Reset, 0, now, false)
     std.sys.Fs.write_durable(segment_path(dir, 0, "seg"), b, .Stable)?
-    write_config(dir, config)?
+    write_config(dir, config, new_uid())?
     sync_parent(dir)?
     open_stream(dir, name, sync, now)?
 }
@@ -112,7 +128,7 @@ pub fn delete_stream(move s: Stream) needs { std.sys.Fs } fails { std.sys.IoErro
 pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged }
 {
-    let config = read_config(dir)?
+    let (config, uid) = read_config(dir)?
     let bases: Vec<u64> = []
     for e in std.sys.Fs.list(dir)? {
         if e.name.ends_with(".seg") && e.name.len() == 24 {
@@ -129,7 +145,7 @@ pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
         tail: std.bytes.Bytes.new(), tail_addr: 0, next_seq: 1, time: 0,
         subjects: std.SecureMap.new()?, ids: std.SecureMap.new()?, ids_before: std.SecureMap.new()?, ids_since: now,
         consumers: Map.new(), places: Map.new(),
-        next_lease: now, seen: Place { seq: 0, addr: 0 },
+        next_lease: now, seen: Place { seq: 0, addr: 0 }, gated: false, waiting: [], flushed: 0, uid, torn: 0,
         unsynced: false, must_sync: false, failed: false, scratch: std.bytes.Bytes.new(),
     }
     for i in 0..bases.len() {
@@ -139,6 +155,9 @@ pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
     }
     s.tail_addr = s.segments[s.segments.len() - 1].end()
     s.seen = Place { seq: s.next_seq - 1, addr: s.tail_addr }
+    // The server may have died between a write and its flush.
+    sync_file(s.active)?
+    s.flushed = s.tail_addr
     s
 }
 
@@ -165,7 +184,8 @@ priv fn load_segment(mut s: Stream, base: u64, end: u64, now: u64) needs { std.s
         if good < size {
             // Cut off in the middle of a commit that nobody was told about. Keep the bytes aside.
             let torn = std.bytes.Bytes.new()
-            let _ = read_file(fd, good, std.num.min(size - good, 67_108_864), mut torn)?
+            let _ = read_file(fd, good, size - good, mut torn)?
+            s.torn = size - good
             let at = base + good
             std.sys.Fs.write_durable("$path.$at.torn", torn, .Stable)?
             truncate_file(fd, good)?
@@ -261,6 +281,9 @@ priv fn absorb(mut s: Stream, b: [u8], r: bloodstream.Record, addr: u64, active:
         let name = std.bytes.to_str(r.subject(b)) ?? ""
         if bloodstream.Event.decode(r.payload(b)) is .Some(e) {
             if e is .Deliver { lease, .. } { s.next_lease = std.num.max(s.next_lease, lease + 1) }
+            if e is .Restore { consumer } {
+                consumer.pending.for_each { _k, p => s.next_lease = std.num.max(s.next_lease, p.lease + 1) }
+            }
             bloodstream.apply_event(mut s.consumers, name, move e)
         }
         return
@@ -370,7 +393,7 @@ pub fn Stream.commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError
     if s.failed { fail std.sys.io(.Invalid, s.dir) }
     if s.tail.len() == 0 { return }
     let i = s.segments.len() - 1
-    let wait = s.sync == .Always && s.must_sync
+    let wait = s.sync == .Always && (s.must_sync || s.gated)
     let done = try {
         write_file(s.active, s.tail_addr - s.segments[i].base, s.tail)?
         if wait { sync_file(s.active)? }
@@ -385,9 +408,47 @@ pub fn Stream.commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError
     if s.tail.cap() > 33_554_432 { s.tail = std.bytes.Bytes.new() }
     s.must_sync = false
     s.unsynced = !wait
-    s.seen = Place { seq: s.next_seq - 1, addr: s.tail_addr }
+    if wait { s.flushed = s.tail_addr }
+    show(mut s)
     if s.segments[i].len >= s.config.segment_bytes { roll(mut s)? }
 }
+
+/// Everything up to the end of the files was committed: readers may see it, now or once it is confirmed.
+priv fn show(mut s: Stream) {
+    let end = Place { seq: s.next_seq - 1, addr: s.tail_addr }
+    if s.gated { s.waiting.push(end) } else { s.seen = end }
+}
+
+/// Enough followers have everything below `addr`.
+pub fn Stream.confirm(mut s: Stream, addr: u64) {
+    let n: u64 = 0
+    while n < s.waiting.len() && s.waiting[n].addr <= addr {
+        s.seen = s.waiting[n]
+        n += 1
+    }
+    if n > 0 { s.waiting.drop_front(n) }
+}
+
+/// Shows nothing from now on before `confirm` allows it. What is on the disk already is hidden as
+/// well if `hide`: after a restart nobody knows whether the followers have it.
+pub fn Stream.gate(mut s: Stream, hide: bool) {
+    if s.gated { return }
+    s.gated = true
+    if hide {
+        s.waiting.push(s.seen)
+        s.seen = Place { seq: s.first_seq() - 1, addr: s.first_addr() }
+    }
+}
+
+/// The end of what was committed here, whether or not readers may see it.
+priv fn last_place(s: Stream) -> Place { if s.waiting.len() > 0 { s.waiting[s.waiting.len() - 1] } else { s.seen } }
+
+/// The address up to which followers may have the log. They must not get what a loss of power
+/// could still take from this server, unless it never waits for the disk anyway.
+pub fn Stream.shippable(s: Stream) -> u64 { if s.sync == .Never { s.tail_addr } else { s.flushed } }
+
+/// The address after the last committed byte.
+pub fn Stream.local_end(s: Stream) -> u64 { s.tail_addr }
 
 /// Waits for the disk if something written has not reached it yet.
 pub fn Stream.flush(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -398,6 +459,7 @@ pub fn Stream.flush(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError 
         fail e
     }
     s.unsynced = false
+    s.flushed = s.tail_addr
 }
 
 /// Finishes the active segment and starts the next one. The new file appears under its name with
@@ -425,7 +487,8 @@ priv fn roll(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
         seg.marks.push(Mark { addr: base + SEGMENT_HEADER, seq: s.next_seq, time: s.time })
         s.segments.push(move seg)
         s.tail_addr = base + b.len()
-        s.seen.addr = s.tail_addr
+        s.flushed = s.tail_addr
+        show(mut s)
         s.unsynced = false
     }
     if done is .Err(e) {
@@ -441,6 +504,7 @@ pub fn Stream.retain(mut s: Stream) -> u64 needs { std.sys.Fs } fails { std.sys.
         let old = s.config.retain_ms != 0 && s.segments[0].last_time + s.config.retain_ms * 1000 < s.time
         let big = s.config.retain_bytes != 0 && s.bytes() > s.config.retain_bytes
         if !old && !big { break }
+        if s.gated && s.segments[1].base > s.seen.addr { break }
         let base = s.segments[0].base
         for i in 0..s.readers.len() {
             if s.readers[i].base == base {
@@ -493,12 +557,12 @@ priv fn reader_fd(mut s: Stream, i: u64) -> i32 needs { std.sys.Fs } fails { std
     fd
 }
 
-/// Appends up to `len` log bytes from `addr` on to `into`, stopping at the end of the segment and
-/// at what readers may see. Answers how many.
+/// Appends up to `len` committed log bytes from `addr` on to `into`, stopping at the end of the
+/// segment. Answers how many. What readers may see is up to the caller.
 priv fn read_log(mut s: Stream, addr: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let i = segment_of(s, addr)
     let base = s.segments[i].base
-    let end = std.num.min(s.segments[i].end(), s.seen.addr)
+    let end = s.segments[i].end()
     if addr >= end { return 0 }
     let fd = reader_fd(mut s, i)?
     read_file(fd, addr - base, std.num.min(len, end - addr), mut into)?
@@ -511,10 +575,10 @@ priv fn skip_header(s: Stream, addr: u64) -> u64 {
 }
 
 /// Goes through the records from `place` on, in order, and calls `visit` with each until it
-/// answers `false`, the visible log ends, or about `budget` bytes were read. Answers the place of
+/// answers `false`, the log reaches `end`, or about `budget` bytes were read. Answers the place of
 /// the first record that was not taken. `place.addr` must be the address of a record.
 @inline
-priv fn walk(mut s: Stream, place: Place, budget: u64, visit: ([u8], bloodstream.Record, u64) -> bool) -> Place
+priv fn walk(mut s: Stream, place: Place, end: u64, budget: u64, visit: ([u8], bloodstream.Record, u64) -> bool) -> Place
     needs { std.sys.Fs } fails { std.sys.IoError, Damaged }
 {
     let b = std.mem.take(mut s.scratch)
@@ -522,10 +586,11 @@ priv fn walk(mut s: Stream, place: Place, budget: u64, visit: ([u8], bloodstream
     let addr = place.addr
     let left = budget
     let going = true
-    while going && left > 0 && addr < s.seen.addr {
+    while going && left > 0 && addr < end {
         addr = skip_header(s, addr)
         b.clear()
-        let want = std.num.min(CHUNK, left)
+        if addr >= end { break }
+        let want = std.num.min(std.num.min(CHUNK, left), end - addr)
         let got = read_log(mut s, addr, want, mut b)?
         if got == 0 { break }
         let at: u64 = 0
@@ -554,12 +619,13 @@ priv fn walk(mut s: Stream, place: Place, budget: u64, visit: ([u8], bloodstream
 
 /// The place of the first message with at least number `seq`.
 pub fn Stream.locate(mut s: Stream, seq: u64) -> Place needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
-    if seq > s.seen.seq { return Place { seq: s.seen.seq + 1, addr: s.seen.addr } }
+    let last = last_place(s)
+    if seq > last.seq { return Place { seq: last.seq + 1, addr: last.addr } }
     let want = std.num.max(seq, s.first_seq())
     let i: u64 = 0
     while i + 1 < s.segments.len() && s.segments[i + 1].base_seq <= want { i += 1 }
     let m = s.segments[i].mark_for_seq(want)
-    walk(mut s, Place { seq: m.seq, addr: m.addr }, std.u64.MAX) { _b, r, _a =>
+    walk(mut s, Place { seq: m.seq, addr: m.addr }, last.addr, std.u64.MAX) { _b, r, _a =>
         r.kind != bloodstream.KIND_MESSAGE || r.seq < want
     }?
 }
@@ -569,7 +635,8 @@ pub fn Stream.locate_time(mut s: Stream, time: u64) -> Place needs { std.sys.Fs 
     let i: u64 = 0
     while i + 1 < s.segments.len() && s.segments[i].last_time < time { i += 1 }
     let m = s.segments[i].mark_for_time(time)
-    walk(mut s, Place { seq: m.seq, addr: m.addr }, std.u64.MAX) { _b, r, _a =>
+    let last = last_place(s)
+    walk(mut s, Place { seq: m.seq, addr: m.addr }, last.addr, std.u64.MAX) { _b, r, _a =>
         r.kind != bloodstream.KIND_MESSAGE || r.time < time
     }?
 }

@@ -1,7 +1,7 @@
 namespace bloodstream.cli
 
 /// Measures a server over its real protocol, from one client thread.
-priv fn bench(a: Bench) needs { std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Problem, bloodstream.client.Failure } {
+priv fn bench(a: Bench) needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Problem, bloodstream.client.Failure } {
     if a.batch == 0 || a.connections == 0 || a.pipeline == 0 || a.messages == 0 { fail problem("the counts must be above 0") }
     let all = a.mode == "all"
     if !all && a.mode != "pub" && a.mode != "latency" && a.mode != "sub" && a.mode != "work" { fail problem("--mode is pub, latency, sub, work or all") }

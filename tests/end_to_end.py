@@ -39,10 +39,24 @@ class Server:
             stderr=subprocess.PIPE, text=True, env={**os.environ, **(self.env or {})},
             preexec_fn=limit if file_limit else None,
         )
-        self.hello = self.process.stderr.readline()
-        if " on " not in self.hello:
-            raise AssertionError(self.hello)
-        self.port = int(self.hello.split(" on ")[1].split(",")[0].rsplit(":", 1)[1])
+        self.log, self.metrics = [], 0
+        while True:
+            line = self.process.stderr.readline()
+            self.log.append(line)
+            if not line:
+                raise AssertionError("".join(self.log))
+            if ": metrics on " in line:
+                self.metrics = int(line.rsplit(":", 1)[1])
+            elif ", data in " in line:
+                self.port = int(line.split(" on ")[1].split(",")[0].rsplit(":", 1)[1])
+                break
+        # A full pipe would block the server.
+        self.reader = threading.Thread(target=self._read_log, args=(self.process.stderr,), daemon=True)
+        self.reader.start()
+
+    def _read_log(self, pipe):
+        for line in pipe:
+            self.log.append(line)
 
     def client(self, **more):
         return bs.connect(port=self.port, **more)
@@ -50,6 +64,7 @@ class Server:
     def stop(self, sig=signal.SIGTERM):
         self.process.send_signal(sig)
         self.process.wait(10)
+        self.reader.join(5)
         self.process.stderr.close()
 
     def __enter__(self):

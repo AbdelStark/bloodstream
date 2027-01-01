@@ -29,6 +29,14 @@ pub enum Command {
     Settle(SettleArgs)
     /// Serve the Model Context Protocol on standard input and output, for agents.
     Mcp(Mcp)
+    /// Make a follower the primary. Stop the old primary first.
+    Promote(Promote)
+    /// Make a token, and print it with its entry for the token file.
+    Token(TokenArgs)
+    /// Check all files of a data directory. Works while the server runs.
+    Verify(Verify)
+    /// Copy all streams of a running server to a directory, or bring such a copy up to date.
+    Backup(Backup)
     /// Measure a running server.
     Bench(Bench)
 }
@@ -36,7 +44,7 @@ pub enum Command {
 /// Where the server is.
 @derive(cli.Command)
 pub struct Remote {
-    @cli.Command(short: "s", help: "address of the server", default: "127.0.0.1:7433")
+    @cli.Command(short: "s", help: "address of the server; several, separated by commas, if there are followers", default: "127.0.0.1:7433")
     pub server: str
     @cli.Command(help: "token of the server; default is the environment variable BLOODSTREAM_TOKEN", default: "")
     pub token: str
@@ -52,6 +60,48 @@ pub struct Serve {
     pub sync: str
     @cli.Command(help: "token that clients must send; default is the environment variable BLOODSTREAM_TOKEN", default: "")
     pub token: str
+    @cli.Command(help: "file with the tokens of many clients, read again on SIGHUP", default: "")
+    pub tokens: str
+    @cli.Command(help: "copy the server at this address instead of taking writes; its token is in the environment variable BLOODSTREAM_FOLLOW_TOKEN", default: "")
+    pub follow: str
+    @cli.Command(help: "followers that must have a message on their disks before it is confirmed", default: "0")
+    pub replicas: u64
+    @cli.Command(help: "address for /metrics, /healthz and /readyz; off without it", default: "")
+    pub metrics: str
+    @cli.Command(help: "most clients at the same time", default: "4096")
+    pub max_connections: u64
+    @cli.Command(help: "most streams", default: "1024")
+    pub max_streams: u64
+    @cli.Command(help: "refuse to publish above this size of all logs; 0 for no limit", default: "0")
+    pub max_bytes: u64
+}
+
+@derive(cli.Command)
+pub struct Promote {
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct TokenArgs {
+    @cli.Command(positional: true, help: "who it is for")
+    pub name: str
+    @cli.Command(help: "read, write, admin or replica", default: "write")
+    pub role: str
+    @cli.Command(help: "stream that it is good for, or the beginning of a name and *; all of them without it")
+    pub stream: Vec<str>
+}
+
+@derive(cli.Command)
+pub struct Verify {
+    @cli.Command(short: "d", help: "directory with the data", default: "./bloodstream-data")
+    pub dir: str
+}
+
+@derive(cli.Command)
+pub struct Backup {
+    @cli.Command(positional: true, help: "directory for the copy")
+    pub dir: str
+    pub remote: Remote
 }
 
 @derive(cli.Command)
