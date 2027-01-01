@@ -1,0 +1,158 @@
+/// Segment files and their indexes.
+///
+/// A stream's log is cut into files called `<base>.seg`, where `base` is the address of the first
+/// byte of the file. Each starts with a header of `SEGMENT_HEADER` bytes, which counts as part of
+/// the address space, and continues with records. Only the last file is written to.
+///
+/// `<base>.idx` is a cache of what a scan of the finished segment would find. Nothing is lost if
+/// it is missing or damaged: the segment is scanned and the index written again.
+namespace bloodstream.server
+
+/// Bytes before the first record of a segment.
+pub const SEGMENT_HEADER: u64 = 64
+
+priv const SEGMENT_MAGIC: u64 = 3_552_586_203_192_904_770 // "BLDSTRM1"
+priv const INDEX_MAGIC: u64 = 3_555_666_987_529_292_866
+/// Log bytes between two marks.
+pub const MARK_EVERY: u64 = 65_536
+
+/// A known place in the log.
+@derive(Copy)
+pub struct Mark {
+    pub addr: u64
+    /// The sequence number of the first message at or after `addr`.
+    pub seq: u64
+    /// The time of the record at `addr`.
+    pub time: u64
+}
+
+/// The newest record of a subject.
+@derive(Copy)
+pub struct Head {
+    pub seq: u64
+    pub addr: u64
+}
+
+/// One file of the log.
+pub struct Segment {
+    pub base: u64
+    /// The sequence number of the first message that is or will be in this segment.
+    pub base_seq: u64
+    /// Bytes of the file, with its header.
+    pub len: u64
+    /// The time of the newest record, or of the creation of the file.
+    pub last_time: u64
+    pub marks: Vec<Mark>
+}
+
+/// The address after the last byte of `s`.
+pub fn Segment.end(s: Segment) -> u64 { s.base + s.len }
+
+/// What a stream directory calls the segment or index that starts at `base`.
+pub fn segment_path(dir: str, base: u64, kind: str) -> str {
+    let digits = "$base"
+    let pad: str = "00000000000000000000"
+    let zeros: view str = pad[0..20 - digits.len()]
+    "$dir/$zeros$digits.$kind"
+}
+
+/// Appends the header of a segment.
+pub fn push_segment_header(mut out: std.bytes.Bytes, base: u64, base_seq: u64, time: u64) {
+    let at = out.len()
+    out.push_u64_le(SEGMENT_MAGIC)
+    out.push_u64_le(base)
+    out.push_u64_le(base_seq)
+    out.push_u64_le(time)
+    for _i in 0..3 { out.push_u64_le(0) }
+    out.push_u32_le(0)
+    out.push_u32_le(std.hash.crc32(out.view_of()[at..at + 60]))
+}
+
+/// Reads the header of the segment called `base`: its first sequence number and its time.
+pub fn read_segment_header(b: [u8], base: u64) -> Option<(u64, u64)> {
+    if b.len() < SEGMENT_HEADER { return .None }
+    let good = std.bytes.load_u64_le(b, 0) == SEGMENT_MAGIC
+        && std.bytes.load_u64_le(b, 8) == base
+        && std.bytes.load_u32_le(b, 60) == std.hash.crc32(b[0..60])
+    if !good { return .None }
+    .Some((std.bytes.load_u64_le(b, 16), std.bytes.load_u64_le(b, 24)))
+}
+
+/// Starts an index file for `s`, which ends before message `next_seq`. The newest record of each subject that the segment touches follows,
+/// by `push_index_subject`, and then `end_index`.
+pub fn begin_index(mut out: std.bytes.Bytes, s: Segment, next_seq: u64) {
+    out.push_u64_le(INDEX_MAGIC)
+    out.push_u64_le(s.base)
+    out.push_u64_le(s.len)
+    out.push_u64_le(next_seq)
+    out.push_u64_le(s.last_time)
+    out.push_u32_le(s.marks.len().to_u32())
+    for m in s.marks {
+        out.push_u64_le(m.addr)
+        out.push_u64_le(m.seq)
+        out.push_u64_le(m.time)
+    }
+}
+
+pub fn push_index_subject(mut out: std.bytes.Bytes, subject: [u8], h: Head) {
+    bloodstream.push_short(mut out, subject)
+    out.push_u64_le(h.seq)
+    out.push_u64_le(h.addr)
+}
+
+pub fn end_index(mut out: std.bytes.Bytes) {
+    out.push_u32_le(std.hash.crc32(out))
+}
+
+/// Fills `s` from the index file `b` and passes each subject in it to `each`. Answers the
+/// number of the first message after the segment, or `None`, with `s` as it was, if the index does
+/// not belong to the segment or is damaged.
+pub fn read_index(b: [u8], mut s: Segment, each: ([u8], Head) -> ()) -> Option<u64> {
+    if b.len() < 48 { return .None }
+    let body = b[0..b.len() - 4]
+    if std.hash.crc32(body) != std.bytes.load_u32_le(b, b.len() - 4) { return .None }
+    let r = std.bytes.Reader.new(body)
+    let same = (r.u64_le() ?? 0) == INDEX_MAGIC && (r.u64_le() ?? 0) == s.base && (r.u64_le() ?? 0) == s.len
+    if !same { return .None }
+    let next_seq = r.u64_le() ?? 0
+    let last_time = r.u64_le() ?? 0
+    let n = (r.u32_le() ?? 0).to_u64()
+    if r.remaining() < n * 24 { return .None }
+    let marks: Vec<Mark> = Vec.with_capacity(n)
+    for _i in 0..n {
+        marks.push(Mark { addr: r.u64_le() ?? 0, seq: r.u64_le() ?? 0, time: r.u64_le() ?? 0 })
+    }
+    while !r.is_empty() {
+        let .Some(n) = r.u8() else { return .None }
+        let at = r.pos()
+        if r.skip(n.to_u64()) is .None { return .None }
+        let .Some(seq) = r.u64_le() else { return .None }
+        let .Some(addr) = r.u64_le() else { return .None }
+        each(body[at..at + n.to_u64()], Head { seq, addr })
+    }
+    s.marks = marks
+    s.last_time = last_time
+    .Some(next_seq)
+}
+
+/// The last mark at or before sequence number `seq`, or the start of the records.
+pub fn Segment.mark_for_seq(s: Segment, seq: u64) -> Mark {
+    let lo: u64 = 0
+    let hi = s.marks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.marks[mid].seq <= seq { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { Mark { addr: s.base + SEGMENT_HEADER, seq: s.base_seq, time: 0 } } else { s.marks[lo - 1] }
+}
+
+/// The last mark strictly before time `time`, or the start of the records.
+pub fn Segment.mark_for_time(s: Segment, time: u64) -> Mark {
+    let lo: u64 = 0
+    let hi = s.marks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.marks[mid].time < time { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { Mark { addr: s.base + SEGMENT_HEADER, seq: s.base_seq, time: 0 } } else { s.marks[lo - 1] }
+}

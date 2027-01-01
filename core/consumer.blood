@@ -1,0 +1,295 @@
+/// The state of a durable consumer, as a fold over events.
+///
+/// A consumer hands messages to workers under leases. Everything that changes it is an `Event`,
+/// the server writes each event into the stream's log as a control record, and applying the same
+/// events in the same order gives the same state. That is how leases survive a restart.
+///
+/// A lease is a number that is never used twice. Only the worker that holds the newest lease of a
+/// message can settle it, so a worker that stalled and lost its message cannot overwrite the work
+/// of the one that took over.
+namespace bloodstream
+
+/// Most leased messages a consumer may allow.
+pub const MAX_INFLIGHT: u64 = 65_536
+
+/// How a consumer behaves. It cannot change after creation.
+pub struct ConsumerConfig {
+    /// Which subjects it takes.
+    pub filter: Vec<u8>
+    /// How long a worker may hold a message before someone else gets it.
+    pub lease_ms: u64
+    /// Deliveries before a message goes to the dead letters; 0 for no limit.
+    pub max_deliver: u64
+    /// Most messages leased at a time.
+    pub max_inflight: u64
+}
+
+/// A message that was delivered and not settled.
+@derive(Copy)
+pub struct Pending {
+    pub seq: u64
+    /// Where its record is in the log.
+    pub addr: u64
+    /// The newest lease; 0 after a worker gave the message back.
+    pub lease: u64
+    /// Milliseconds since 1970 from which it may be delivered again.
+    pub deadline: u64
+    pub attempts: u64
+}
+
+/// A durable consumer.
+pub struct Consumer {
+    pub config: ConsumerConfig
+    /// The next sequence number that was never considered. Every earlier message is settled,
+    /// filtered out, or in `pending`.
+    pub cursor: u64
+    pub pending: Map<u64, Pending>
+    /// No pending message is due before this time.
+    pub next_due: u64
+}
+
+/// The identity and place of a delivered message.
+@derive(Copy)
+pub struct Delivered {
+    pub seq: u64
+    pub addr: u64
+}
+
+/// A change to a consumer.
+pub enum Event {
+    Create { config: ConsumerConfig, cursor: u64 }
+    Delete
+    /// Messages handed out under one lease. `cursor` also covers messages that were passed over.
+    Deliver { lease: u64, deadline: u64, cursor: u64, items: Vec<Delivered> }
+    /// Messages settled for good.
+    Settle { seqs: Vec<u64> }
+    /// A message given back, to be delivered again from `at` on.
+    Release { seq: u64, at: u64 }
+    /// More time for messages under their current lease.
+    Extend { seqs: Vec<u64>, deadline: u64 }
+    /// Forget every consumer. A segment starts with this and one `Restore` for each consumer, so
+    /// older segments can be deleted.
+    Reset
+    /// A consumer as it was when the segment started.
+    Restore { consumer: Consumer }
+}
+
+/// Whether a worker may settle a message.
+@derive(Copy, Eq)
+pub enum Verdict {
+    /// The worker holds the newest lease.
+    Held
+    /// The message was leased again or given back since.
+    Lost
+    /// The message is not pending: it was settled before, or never delivered.
+    Gone
+}
+
+/// A new consumer.
+pub fn Consumer.new(move config: ConsumerConfig, cursor: u64) -> Consumer {
+    Consumer { config, cursor, pending: Map.new(), next_due: std.u64.MAX }
+}
+
+/// Whether the holder of `lease` may settle `seq`.
+pub fn Consumer.verdict(c: Consumer, seq: u64, lease: u64) -> Verdict {
+    match c.pending.lookup(seq) {
+        .None => .Gone,
+        .Some(p) => if p.lease == lease && lease != 0 { .Held } else { .Lost },
+    }
+}
+
+/// How many more messages may be leased.
+pub fn Consumer.room(c: Consumer) -> u64 {
+    let n = c.pending.len()
+    if n >= c.config.max_inflight { 0 } else { c.config.max_inflight - n }
+}
+
+/// Up to `limit` pending messages that may be delivered again at `now`, oldest first.
+pub fn Consumer.due(mut c: Consumer, now: u64, limit: u64) -> Vec<Pending> {
+    let out: Vec<Pending> = []
+    if now < c.next_due { return out }
+    let next = std.u64.MAX
+    for p in c.pending.values_view() {
+        if p.deadline <= now { out.push(p) }
+        next = std.num.min(next, p.deadline)
+    }
+    c.next_due = next
+    out.sort_unstable_by { a, b => a.seq.cmp(b.seq) }
+    out.truncate(limit)
+    out
+}
+
+/// Whether `p` has used up its deliveries.
+pub fn Consumer.is_spent(c: Consumer, p: Pending) -> bool {
+    c.config.max_deliver != 0 && p.attempts >= c.config.max_deliver
+}
+
+/// Applies `e`, which concerns the consumer called `name`, to all consumers of a stream.
+pub fn apply_event(mut all: Map<str, Consumer>, name: str, move e: Event) {
+    match move e {
+        .Create { config, cursor } => all.insert(name.clone(), Consumer.new(move config, cursor)),
+        .Restore { consumer } => all.insert(name.clone(), move consumer),
+        .Delete => { let _ = all.remove(name) },
+        .Reset => all.clear(),
+        other => {
+            let .Some(i) = all.index_of_str_opt(name) else { return }
+            all.with_value_mut(i) { mut c => c.apply(other) }
+        },
+    }
+}
+
+/// Applies `e`. Events that concern the set of consumers change nothing here.
+pub fn Consumer.apply(mut c: Consumer, e: Event) {
+    match e {
+        .Create { .. } | .Delete | .Reset | .Restore { .. } => {},
+        .Deliver { lease, deadline, cursor, items } => {
+            for d in items {
+                let before = if c.pending.lookup(d.seq) is .Some(p) { p.attempts } else { 0 }
+                c.pending.insert(d.seq, Pending { seq: d.seq, addr: d.addr, lease, deadline, attempts: before + 1 })
+            }
+            if cursor > c.cursor { c.cursor = cursor }
+            if items.len() > 0 { c.next_due = std.num.min(c.next_due, deadline) }
+        },
+        .Settle { seqs } => {
+            for s in seqs { let _ = c.pending.remove(s) }
+        },
+        .Release { seq, at } => {
+            if c.pending.lookup(seq) is .Some(p) {
+                c.pending.insert(seq, Pending { lease: 0, deadline: at, ..p })
+                c.next_due = std.num.min(c.next_due, at)
+            }
+        },
+        .Extend { seqs, deadline } => {
+            for s in seqs {
+                if c.pending.lookup(s) is .Some(p) { c.pending.insert(s, Pending { deadline, ..p }) }
+            }
+            if seqs.len() > 0 { c.next_due = std.num.min(c.next_due, deadline) }
+        },
+    }
+}
+
+/// Appends `e` in the form that control records carry.
+pub fn Event.encode(e: Event, mut out: std.bytes.Bytes) {
+    match e {
+        .Create { config, cursor } => {
+            out.push_byte(1)
+            out.push_u64_le(cursor)
+            push_config(mut out, config)
+        },
+        .Delete => out.push_byte(2),
+        .Deliver { lease, deadline, cursor, items } => {
+            out.push_byte(3)
+            out.push_u64_le(lease)
+            out.push_u64_le(deadline)
+            out.push_u64_le(cursor)
+            for d in items {
+                out.push_u64_le(d.seq)
+                out.push_u64_le(d.addr)
+            }
+        },
+        .Settle { seqs } => {
+            out.push_byte(4)
+            for s in seqs { out.push_u64_le(s) }
+        },
+        .Release { seq, at } => {
+            out.push_byte(5)
+            out.push_u64_le(seq)
+            out.push_u64_le(at)
+        },
+        .Extend { seqs, deadline } => {
+            out.push_byte(6)
+            out.push_u64_le(deadline)
+            for s in seqs { out.push_u64_le(s) }
+        },
+        .Reset => out.push_byte(7),
+        .Restore { consumer } => {
+            out.push_byte(8)
+            consumer.encode(mut out)
+        },
+    }
+}
+
+priv fn push_config(mut out: std.bytes.Bytes, c: ConsumerConfig) {
+    out.push_u64_le(c.lease_ms)
+    out.push_u64_le(c.max_deliver)
+    out.push_u64_le(c.max_inflight)
+    out.push_u16_le(c.filter.len().to_u16())
+    out.push_bytes(c.filter)
+}
+
+priv fn take_config(mut r: std.bytes.Reader) -> Option<ConsumerConfig> {
+    let lease_ms = r.u64_le()?
+    let max_deliver = r.u64_le()?
+    let max_inflight = r.u64_le()?
+    let n = r.u16_le()?.to_u64()
+    let filter = r.take(n)?
+    if !is_filter(filter) { return .None }
+    .Some(ConsumerConfig { filter: filter.to_vec(), lease_ms, max_deliver, max_inflight })
+}
+
+priv fn take_seqs(mut r: std.bytes.Reader) -> Vec<u64> {
+    let seqs: Vec<u64> = Vec.with_capacity(r.remaining() / 8)
+    while r.u64_le() is .Some(s) { seqs.push(s) }
+    seqs
+}
+
+/// Reads what `Event.encode` wrote; `None` for anything else.
+pub fn Event.decode(b: [u8]) -> Option<Event> {
+    let r = std.bytes.Reader.new(b)
+    let op = r.u8()?
+    let e: Event = match op {
+        1 => {
+            let cursor = r.u64_le()?
+            .Create { config: take_config(mut r)?, cursor }
+        },
+        2 => .Delete,
+        3 => {
+            let lease = r.u64_le()?
+            let deadline = r.u64_le()?
+            let cursor = r.u64_le()?
+            let items: Vec<Delivered> = Vec.with_capacity(r.remaining() / 16)
+            while r.remaining() >= 16 {
+                items.push(Delivered { seq: r.u64_le()?, addr: r.u64_le()? })
+            }
+            .Deliver { lease, deadline, cursor, items }
+        },
+        4 => .Settle { seqs: take_seqs(mut r) },
+        5 => .Release { seq: r.u64_le()?, at: r.u64_le()? },
+        6 => {
+            let deadline = r.u64_le()?
+            .Extend { seqs: take_seqs(mut r), deadline }
+        },
+        7 => .Reset,
+        8 => .Restore { consumer: Consumer.decode(mut r)? },
+        _ => return .None,
+    }
+    if r.is_empty() { .Some(e) } else { .None }
+}
+
+/// Appends the whole state of `c`, for a snapshot.
+pub fn Consumer.encode(c: Consumer, mut out: std.bytes.Bytes) {
+    push_config(mut out, c.config)
+    out.push_u64_le(c.cursor)
+    out.push_u32_le(c.pending.len().to_u32())
+    for p in c.pending.values_view() {
+        out.push_u64_le(p.seq)
+        out.push_u64_le(p.addr)
+        out.push_u64_le(p.lease)
+        out.push_u64_le(p.deadline)
+        out.push_u64_le(p.attempts)
+    }
+}
+
+/// Reads what `Consumer.encode` wrote.
+pub fn Consumer.decode(mut r: std.bytes.Reader) -> Option<Consumer> {
+    let config = take_config(mut r)?
+    let cursor = r.u64_le()?
+    let n = r.u32_le()?.to_u64()
+    let c = Consumer.new(move config, cursor)
+    c.next_due = 0
+    for _i in 0..n {
+        let p = Pending { seq: r.u64_le()?, addr: r.u64_le()?, lease: r.u64_le()?, deadline: r.u64_le()?, attempts: r.u64_le()? }
+        c.pending.insert(p.seq, p)
+    }
+    .Some(c)
+}

@@ -1,0 +1,344 @@
+namespace bloodstream.server
+
+priv const NOW: u64 = 1_800_000_000_000_000
+
+priv fn open_new(config: bloodstream.StreamConfig) -> Stream needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    create_stream("/d/s", "s", config, .Always, NOW)?
+}
+
+priv fn reopen(move s: Stream, now: u64) -> Stream needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    s.close()
+    open_stream("/d/s", "s", .Always, now)?
+}
+
+/// One message to publish.
+struct Out {
+    subject: str
+    id: str = ""
+    payload: str = "x"
+}
+
+priv fn request(items: Vec<Out>, mut b: std.bytes.Bytes) -> Publish {
+    b.clear()
+    let entries: Vec<bloodstream.Entry> = []
+    for o in items {
+        let at = b.len()
+        bloodstream.push_entry(mut b, o.subject, o.id, o.payload)
+        if bloodstream.entry_at(b, at) is .Some(e) { entries.push(e) }
+    }
+    Publish { flags: 0, expect: 0, consumer: "", leases: [], entries }
+}
+
+priv fn put(mut s: Stream, items: Vec<Out>) -> Published fails { Refused } {
+    let b = std.bytes.Bytes.new()
+    let p = request(items, mut b)
+    let seqs: Vec<u64> = []
+    s.publish(b, p, mut seqs)?
+}
+
+priv fn code_of(r: Result<Published, Refused>) -> bloodstream.Code {
+    match r { .Ok(_) => .Unknown, .Err(e) => e.code }
+}
+
+/// The messages in `b` as `seq subject payload` lines, leaving out what readers leave out.
+priv fn lines(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < b.len() {
+        let .Whole(r) = bloodstream.parse(b, at) else { out.push_str("BROKEN"); break }
+        if !r.intact(b) { out.push_str("DAMAGED") }
+        if r.kind == bloodstream.KIND_MESSAGE {
+            out.push_u64(r.seq)
+            out.push_byte(' ')
+            out.push_bytes(r.subject(b))
+            out.push_byte(' ')
+            out.push_bytes(r.payload(b))
+            out.push_byte('\n')
+        }
+        at += r.len
+    }
+    out.to_str() ?? "NOT TEXT"
+}
+
+/// Everything from message `seq` on that `filter` takes, in pages of `page` bytes.
+priv fn all(mut s: Stream, seq: u64, filter: str, page: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let b = std.bytes.Bytes.new()
+    let place = s.locate(seq)?
+    while place.seq <= s.seen.seq { place = s.fetch(place, filter, page, mut b)? }
+    lines(b)
+}
+
+priv fn past(mut s: Stream, subject: str, before: u64, limit: u64) -> (str, Page) needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let b = std.bytes.Bytes.new()
+    let p = s.history(subject, before, limit, 1_000_000, mut b)?
+    (lines(b), p)
+}
+
+test "published messages are read back, also after a restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        let p = put(mut s, [Out { subject: "a.1", payload: "one" }, Out { subject: "b", payload: "two" }])?
+        assert p.first == 1 && p.last == 2
+        assert all(mut s, 1, ">", 100)? == ""
+        s.commit()?
+        let _ = put(mut s, [Out { subject: "a.2", payload: "three" }])?
+        s.commit()?
+        for page in [1u64, 60, 10_000] {
+            assert all(mut s, 1, ">", page)? == "1 a.1 one\n2 b two\n3 a.2 three\n"
+            assert all(mut s, 2, "a.*", page)? == "3 a.2 three\n"
+        }
+        s = reopen(move s, NOW)?
+        assert all(mut s, 1, ">", 1000)? == "1 a.1 one\n2 b two\n3 a.2 three\n"
+        assert put(mut s, [Out { subject: "c" }])?.first == 4
+        s.close()
+    }
+}
+
+test "a repeated id is not written twice" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        assert put(mut s, [Out { subject: "a", id: "x" }, Out { subject: "a", id: "x" }])?.repeated == 1
+        s.commit()?
+        let p = put(mut s, [Out { subject: "a", id: "x" }])?
+        assert p.first == 0 && p.repeated == 1
+        s = reopen(move s, NOW + 1000)?
+        assert put(mut s, [Out { subject: "a", id: "x" }])?.repeated == 1
+        let q = put(mut s, [Out { subject: "a", id: "y" }, Out { subject: "a", id: "x" }, Out { subject: "a" }])?
+        assert q.first == 2 && q.last == 3 && q.repeated == 1
+        s.commit()?
+        // Within the window an id is always known, and after two windows it never is.
+        s.tick(NOW + 119_000_000)
+        assert put(mut s, [Out { subject: "a", id: "x" }])?.repeated == 1
+        s.tick(NOW + 121_000_000)
+        assert put(mut s, [Out { subject: "a", id: "x" }])?.repeated == 1
+        s.tick(NOW + 500_000_000)
+        assert put(mut s, [Out { subject: "a", id: "x" }])?.repeated == 0
+        s.close()
+    }
+}
+
+test "expectations guard the stream and the subject" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        let b = std.bytes.Bytes.new()
+        let seqs: Vec<u64> = []
+        let p = request([Out { subject: "a" }], mut b)
+        p.flags = bloodstream.EXPECT_SUBJECT
+        assert s.publish(b, p, mut seqs)?.first == 1
+        assert code_of(try s.publish(b, p, mut seqs)) == .Conflict
+        p.expect = 1
+        assert s.publish(b, p, mut seqs)?.first == 2
+        let q = request([Out { subject: "b" }], mut b)
+        q.flags = bloodstream.EXPECT_STREAM
+        q.expect = 1
+        assert code_of(try s.publish(b, q, mut seqs)) == .Conflict
+        q.expect = 2
+        assert s.publish(b, q, mut seqs)?.first == 3
+        assert code_of(try put(mut s, [Out { subject: "a b" }])) == .BadRequest
+        assert code_of(try put(mut s, [Out { subject: "$$dead.x" }])) == .BadRequest
+        s.close()
+    }
+}
+
+priv fn refuses(mut s: Stream, from: str, at: u64, to: str) -> bool needs { std.sys.Fs } {
+    let n: Option<u64> = try s.fork(from, at, to)
+    n is .None
+}
+
+test "history follows one subject and forks share their past" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        for i in 1u64..6 {
+            let _ = put(mut s, [Out { subject: "run.1", payload: "step$i" }, Out { subject: "noise" }])?
+        }
+        s.commit()?
+        let (last, page) = past(mut s, "run.1", 0, 2)?
+        assert last == "7 run.1 step4\n9 run.1 step5\n"
+        let (rest, page2) = past(mut s, "run.1", page.before, 99)?
+        assert rest == "1 run.1 step1\n3 run.1 step2\n5 run.1 step3\n"
+        assert page2.before == 0 && !page2.truncated
+
+        assert s.fork("run.1", 5, "run.1b")? == 5
+        let _ = put(mut s, [Out { subject: "run.1b", payload: "other" }])?
+        s.commit()?
+        let (forked, _) = past(mut s, "run.1b", 0, 99)?
+        assert forked == "1 run.1 step1\n3 run.1 step2\n5 run.1 step3\n11 run.1b other\n"
+        // A fork of a fork, at a message from before the first fork.
+        assert s.fork("run.1b", 3, "run.1c")? == 3
+        s.commit()?
+        s = reopen(move s, NOW)?
+        let (third, _) = past(mut s, "run.1c", 0, 99)?
+        assert third == "1 run.1 step1\n3 run.1 step2\n"
+        let b = std.bytes.Bytes.new()
+        let p = request([Out { subject: "run.1c" }], mut b)
+        p.flags = bloodstream.EXPECT_SUBJECT
+        p.expect = 3
+        let seqs: Vec<u64> = []
+        assert s.publish(b, p, mut seqs)?.first == 12
+        assert refuses(mut s, "run.1", 4, "run.x")
+        assert refuses(mut s, "run.1", 1, "run.1b")
+        assert refuses(mut s, "nope", 0, "run.x")
+        s.close()
+    }
+}
+
+priv fn jobs(mut s: Stream, max_deliver: u64) fails { Refused } {
+    s.create_consumer("w", bloodstream.ConsumerConfig { filter: std.bytes.of_str("job.>"), lease_ms: 1000, max_deliver, max_inflight: 10 }, 1)?
+}
+
+priv fn take(mut s: Stream, max: u64, now_ms: u64) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let b = std.bytes.Bytes.new()
+    let p = s.pull("w", max, 1_000_000, now_ms, mut b)?
+    s.commit()?
+    (lines(b), p.lease)
+}
+
+test "workers get messages once, and again when the lease runs out" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        jobs(mut s, 0)?
+        let _ = put(mut s, [Out { subject: "job.a" }, Out { subject: "log" }, Out { subject: "job.b" }])?
+        s.commit()?
+        let (first, one) = take(mut s, 1, 5000)?
+        assert first == "1 job.a x\n"
+        let (second, two) = take(mut s, 9, 5000)?
+        assert second == "3 job.b x\n"
+        assert one != two
+        assert take(mut s, 9, 5999)?.0 == ""
+        // Leases survive the restart.
+        s = reopen(move s, NOW)?
+        assert take(mut s, 9, 5999)?.0 == ""
+        let v = std.bytes.Bytes.new()
+        s.settle("w", bloodstream.SETTLE_DONE, 0, [Lease { seq: 1, lease: one }, Lease { seq: 3, lease: one }], 5999, mut v)?
+        assert std.bytes.eq(v, [0, 1])
+        let (again, three) = take(mut s, 9, 6000)?
+        assert again == "3 job.b x\n" && three > two
+        v.clear()
+        s.settle("w", bloodstream.SETTLE_DONE, 0, [Lease { seq: 3, lease: two }, Lease { seq: 3, lease: three }, Lease { seq: 1, lease: one }], 6000, mut v)?
+        assert std.bytes.eq(v, [1, 0, 2])
+        assert take(mut s, 9, 99_000)?.0 == ""
+        s.close()
+    }
+}
+
+test "a step commits its result and its lease together, and only once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        jobs(mut s, 0)?
+        let _ = put(mut s, [Out { subject: "job.a" }])?
+        s.commit()?
+        let (_, slow) = take(mut s, 1, 5000)?
+        let (_, fast) = take(mut s, 1, 6000)?
+        let b = std.bytes.Bytes.new()
+        let seqs: Vec<u64> = []
+        let p = request([Out { subject: "done.a", id: "a-1", payload: "result" }], mut b)
+        p.consumer = "w"
+        p.leases = [Lease { seq: 1, lease: slow }]
+        assert code_of(try s.publish(b, p, mut seqs)) == .LeaseLost
+        p.leases = [Lease { seq: 1, lease: fast }]
+        assert s.publish(b, p, mut seqs)?.first == 2
+        // The worker did not hear the answer and sends the step again.
+        assert s.publish(b, p, mut seqs)?.repeated == 1
+        s.commit()?
+        s = reopen(move s, NOW)?
+        assert all(mut s, 2, ">", 1000)? == "2 done.a result\n"
+        assert take(mut s, 9, 99_000)?.0 == ""
+        s.close()
+    }
+}
+
+test "a message that keeps failing ends in the dead letters" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        jobs(mut s, 2)?
+        let _ = put(mut s, [Out { subject: "job.a", payload: "poison" }])?
+        s.commit()?
+        let (_, l) = take(mut s, 1, 5000)?
+        let v = std.bytes.Bytes.new()
+        s.settle("w", bloodstream.SETTLE_RETRY, 50, [Lease { seq: 1, lease: l }], 5000, mut v)?
+        s.commit()?
+        assert take(mut s, 1, 5049)?.0 == ""
+        assert take(mut s, 1, 5050)?.0 == "1 job.a poison\n"
+        assert take(mut s, 1, 7000)?.0 == ""
+        assert all(mut s, 1, "$$dead.>", 1000)? == "2 $$dead.w.job.a poison\n"
+        assert all(mut s, 1, "job.>", 1000)? == "1 job.a poison\n"
+        s = reopen(move s, NOW)?
+        assert take(mut s, 1, 99_000)?.0 == ""
+        s.close()
+    }
+}
+
+test "small segments change nothing for readers" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{ segment_bytes: 400 })?
+        jobs(mut s, 0)?
+        let want = ""
+        for i in 1u64..40 {
+            let subject = if i % 3 == 0 { "job.$i" } else { "run.${i % 4}" }
+            let _ = put(mut s, [Out { subject: subject.clone(), payload: "p$i" }])?
+            want.push("$i $subject p$i\n")
+            s.commit()?
+        }
+        assert s.segments.len() > 5
+        let (got, l) = take(mut s, 3, 5000)?
+        assert got == "3 job.3 p3\n6 job.6 p6\n9 job.9 p9\n"
+        assert all(mut s, 1, ">", 100)? == want
+        let before = past(mut s, "run.1", 0, 99)?.0
+        // Once with indexes, once without, and once with a damaged one.
+        for round in 0u64..3 {
+            s = reopen(move s, NOW + 600_000_000)?
+            assert all(mut s, 1, ">", 100)? == want
+            assert all(mut s, 20, ">", 100)?.starts_with("20 run.0 p20\n21 job.21 p21\n")
+            assert past(mut s, "run.1", 0, 99)?.0 == before
+            assert s.consumers.values_view()[0].pending.len() == 3
+            assert s.consumers.values_view()[0].verdict(6, l) == .Held
+            let idx = segment_path("/d/s", s.segments[1].base, "idx")
+            if round == 0 { std.sys.Fs.remove(idx)? } else { std.sys.Fs.write(idx, [1, 2, 3])? }
+        }
+        s.close()
+    }
+}
+
+test "retention drops whole segments and says where history was cut" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{ segment_bytes: 400, retain_bytes: 1500 })?
+        jobs(mut s, 0)?
+        for i in 1u64..40 {
+            let _ = put(mut s, [Out { subject: "job.a", payload: "p$i" }, Out { subject: "once.$i" }])?
+            s.commit()?
+            if i == 2 { let _ = take(mut s, 1, 5000)? }
+            let _ = s.retain()?
+        }
+        assert s.bytes() <= 1500
+        let first = s.first_seq()
+        assert first > 50
+        assert s.subjects.len() < 15
+        let (_, page) = past(mut s, "job.a", 0, 99)?
+        assert page.truncated && page.before == 0
+        // The leased message is gone with its segment, and the worker goes on with what is left.
+        assert take(mut s, 1, 99_000)?.0.starts_with("$first job.a ") || take(mut s, 1, 99_000)?.0.starts_with("${first + 1} job.a ")
+        s = reopen(move s, NOW)?
+        assert s.first_seq() == first
+        assert all(mut s, 1, ">", 1000)?.starts_with("$first ")
+        s.close()
+    }
+}
+
+test "damage in a finished segment is reported, not skipped" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{ segment_bytes: 400 })?
+        for i in 1u64..20 {
+            let _ = put(mut s, [Out { subject: "a", payload: "p$i" }])?
+            s.commit()?
+        }
+        let path = segment_path("/d/s", 0, "seg")
+        let b = std.sys.Fs.read(path)?
+        b[200] = b[200] ^ 4
+        std.sys.Fs.write(path, b)?
+        let read: Option<str> = try all(mut s, 1, "a", 1000)
+        assert read is .None
+        s.close()
+        let opened = try { open_stream("/d/s", "s", .Always, NOW)?.close(); true } catch { Damaged { what } => !what.contains("damaged record at byte"), _ => true }
+        assert !opened
+    }
+}

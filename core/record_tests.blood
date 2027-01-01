@@ -1,0 +1,54 @@
+namespace bloodstream
+
+priv fn whole(b: [u8], at: u64) -> Record fails { std.NotFound } {
+    match parse(b, at) {
+        .Whole(r) => r,
+        _ => fail std.NotFound {},
+    }
+}
+
+test "a record comes back as written" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("xx")
+    let n = push_record(mut b, Stamp { seq: 7, time: 9, prev: 11, more: true }, "runs.1", "id-1", "hello")
+    assert n == 40 + 6 + 4 + 5
+    let r = whole(b, 2)?
+    assert r.seq == 7 && r.time == 9 && r.prev == 11 && r.kind == KIND_MESSAGE
+    assert r.more()
+    assert r.intact(b)
+    assert std.bytes.eq(r.subject(b), "runs.1")
+    assert std.bytes.eq(r.id(b), "id-1")
+    assert std.bytes.eq(r.payload(b), "hello")
+}
+
+test "every flipped bit is noticed" {
+    let b = std.bytes.Bytes.new()
+    let n = push_record(mut b, Stamp { seq: 1, time: 2, prev: 0 }, "a", "", "payload")
+    for i in 0..n * 8 {
+        let was = b.byte(i / 8)
+        b.set(i / 8, was ^ (1u8 << (i % 8).to_u8()))
+        let caught = match parse(b, 0) {
+            .Whole(r) => !r.intact(b),
+            _ => true,
+        }
+        assert caught
+        b.set(i / 8, was)
+    }
+    assert whole(b, 0)?.intact(b)
+}
+
+test "every prefix is short, never wrong" {
+    let b = std.bytes.Bytes.new()
+    let n = push_record(mut b, Stamp { seq: 1, time: 2, prev: 0 }, "a.b", "k", "payload")
+    for cut in 0..n {
+        assert parse(b.view_of()[0..cut], 0) is .Short { .. }
+    }
+}
+
+test "zeros and noise are not records" (seed: u64, mut t: std.Tape) {
+    let z = std.bytes.Bytes.zeroed(64)
+    assert parse(z, 0) is .Bad
+    let b = std.bytes.Bytes.new()
+    for _i in 0..64 { b.push_byte(t.pick(256).to_u8()) }
+    if parse(b, 0) is .Whole(r) { assert !r.intact(b) }
+}

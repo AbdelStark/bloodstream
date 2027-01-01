@@ -1,0 +1,158 @@
+/// Power cuts. Every test runs the real stream on a simulated disk that loses, keeps or tears
+/// whatever was not flushed.
+namespace bloodstream.server
+
+/// What a run of random publishers was told, and what it tried last.
+struct Told {
+    /// `seq` of the last message of every batch that was confirmed.
+    confirmed: u64
+    /// The last message of each batch, confirmed or not.
+    ends: Vec<u64>
+}
+
+/// Publishes batches until the disk fails or `steps` is over.
+priv fn busy(mut s: Stream, mut t: std.Tape, steps: u64, mut told: Told) needs { std.sys.Fs } {
+    for _i in 0..steps {
+        let items: Vec<Out> = []
+        for _k in 0..t.pick(4) + 1 {
+            items.push(Out { subject: "s.${t.pick(3)}", payload: "n${s.next_seq + items.len()}" })
+        }
+        let done = try { put(mut s, items)?.last } catch { Refused { .. } => return }
+        told.ends.push(done)
+        s.commit() catch { _ => return }
+        told.confirmed = done
+        let _: Option<u64> = try s.retain()
+    }
+}
+
+/// Whether the log holds messages 1 to n in order, with n the end of a batch and nothing
+/// confirmed missing, and whether the chains of the subjects agree with it.
+priv fn holds(mut s: Stream, told: Told) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let n = s.next_seq - 1
+    if n < told.confirmed || (n != 0 && !told.ends.contains(n)) { return false }
+    let text = all(mut s, 1, ">", 500)?
+    let seq: u64 = 0
+    for line in text.lines() {
+        seq += 1
+        if !line.starts_with("$seq s.") || !line.ends_with(" n$seq") { return false }
+    }
+    let linked: u64 = 0
+    for i in 0u64..3 {
+        if s.head("s.$i") is .Some(_) { linked += past(mut s, "s.$i", 0, 9999)?.0.lines().len() }
+    }
+    seq == n && linked == n
+}
+
+test "a power cut never loses a confirmed message or splits a batch" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for _round in 0u64..8 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let told = Told { confirmed: 0, ends: [] }
+            let s = open_new(.{ segment_bytes: 300 })?
+            // Three cuts in the life of one stream.
+            for _life in 0u64..3 {
+                let _ = std.sim.Disk.run(.Cut { at: t.pick(30) + 1, before: t.pick(2) == 0 })?
+                busy(mut s, mut t, 8, mut told)
+                s.close()
+                let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1_000_000) })?
+                s = open_stream("/d/s", "s", .Always, NOW)?
+                assert holds(mut s, told)?
+                // What survived counts as told from now on.
+                told.confirmed = s.next_seq - 1
+                told.ends.push(told.confirmed)
+            }
+            s.close()
+        }
+    }
+}
+
+test "a power cut without flushes loses only the end of the log" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for _round in 0u64..8 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let told = Told { confirmed: 0, ends: [] }
+            let s = open_new(.{ segment_bytes: 300 })?
+            s.sync = .Never
+            let _ = std.sim.Disk.run(.Cut { at: t.pick(30) + 1, before: t.pick(2) == 0 })?
+            busy(mut s, mut t, 8, mut told)
+            s.close()
+            let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1_000_000) })?
+            s = open_stream("/d/s", "s", .Always, NOW)?
+            told.confirmed = 0
+            assert holds(mut s, told)?
+            s.close()
+        }
+    }
+}
+
+test "a cut that leaves holes in the last batch drops that batch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        let _ = put(mut s, [Out { subject: "a", payload: "kept" }])?
+        s.commit()?
+        let from = s.bytes()
+        let _ = put(mut s, [Out { subject: "b", payload: "0123456789" }, Out { subject: "b", payload: "0123456789" }])?
+        s.commit()?
+        let size = s.bytes()
+        s.close()
+        let path = segment_path("/d/s", 0, "seg")
+        let whole = std.sys.Fs.read(path)?
+        for hole in from..size {
+            let b = whole.clone()
+            b[hole] = b[hole] ^ 255
+            std.sys.Fs.write(path, b)?
+            let r = open_stream("/d/s", "s", .Always, NOW)?
+            assert all(mut r, 1, ">", 1000)? == "1 a kept\n"
+            assert r.bytes() == from
+            r.close()
+        }
+    }
+}
+
+test "a cut while a stream is created leaves nothing in the way" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for at in 1u64..12 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let _ = std.sim.Disk.run(.Cut { at, before: t.pick(2) == 0 })?
+            let first = try { open_new(.{})?.close(); true } catch { _ => false }
+            let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1_000_000) })?
+            if std.sys.Fs.exists("/d/s/stream.json")? {
+                open_stream("/d/s", "s", .Always, NOW)?.close()
+            } else {
+                // Confirmed means that it stays.
+                assert !first
+                open_new(.{})?.close()
+            }
+        }
+    }
+}
+
+test "a step that was cut off happened fully or not at all" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for at in 1u64..5 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let s = open_new(.{})?
+            jobs(mut s, 0)?
+            let _ = put(mut s, [Out { subject: "job.a" }])?
+            s.commit()?
+            let (_, l) = take(mut s, 1, 5000)?
+            let b = std.bytes.Bytes.new()
+            let p = request([Out { subject: "done.a", payload: "result" }, Out { subject: "log" }], mut b)
+            p.consumer = "w"
+            p.leases = [Lease { seq: 1, lease: l }]
+            let seqs: Vec<u64> = []
+            let _ = s.publish(b, p, mut seqs)?
+            let _ = std.sim.Disk.run(.Cut { at, before: t.pick(2) == 0 })?
+            let told = try { s.commit()?; true } catch { _ => false }
+            s.close()
+            let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1_000_000) })?
+            s = open_stream("/d/s", "s", .Always, NOW)?
+            let wrote = s.next_seq == 4
+            let waits = take(mut s, 1, 99_000)?.0 == "1 job.a x\n"
+            assert wrote || s.next_seq == 2
+            assert wrote != waits
+            assert wrote || !told
+            s.close()
+        }
+    }
+}

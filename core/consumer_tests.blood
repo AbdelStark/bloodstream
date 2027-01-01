@@ -1,0 +1,137 @@
+namespace bloodstream
+
+priv fn sample(max_deliver: u64) -> Consumer {
+    Consumer.new(ConsumerConfig { filter: std.bytes.of_str("jobs.>"), lease_ms: 100, max_deliver, max_inflight: 4 }, 1)
+}
+
+priv fn deliver(mut c: Consumer, lease: u64, deadline: u64, seq: u64) {
+    c.apply(.Deliver { lease, deadline, cursor: seq + 1, items: [Delivered { seq, addr: seq * 10 }] })
+}
+
+test "only the newest lease settles a message" {
+    let c = sample(0)
+    deliver(mut c, 50, 1000, 1)
+    assert c.verdict(1, 50) == .Held
+    assert c.verdict(1, 49) == .Lost
+    assert c.verdict(2, 50) == .Gone
+    assert c.due(999, 10).len() == 0
+    assert c.due(1000, 10).len() == 1
+    deliver(mut c, 51, 2000, 1)
+    assert c.verdict(1, 50) == .Lost
+    assert c.verdict(1, 51) == .Held
+    c.apply(.Settle { seqs: [1] })
+    assert c.verdict(1, 51) == .Gone
+    assert c.cursor == 2
+}
+
+test "a message given back waits and loses its lease" {
+    let c = sample(0)
+    deliver(mut c, 50, 1000, 1)
+    c.apply(.Release { seq: 1, at: 300 })
+    assert c.verdict(1, 50) == .Lost
+    assert c.verdict(1, 0) == .Lost
+    assert c.due(299, 10).len() == 0
+    assert c.due(300, 10).len() == 1
+}
+
+test "more time moves the deadline" {
+    let c = sample(0)
+    deliver(mut c, 50, 1000, 1)
+    c.apply(.Extend { seqs: [1], deadline: 5000 })
+    assert c.due(1000, 10).len() == 0
+    assert c.due(4999, 10).len() == 0
+    assert c.due(5000, 10).len() == 1
+}
+
+test "due messages come oldest first and deliveries run out" {
+    let c = sample(2)
+    for s in [3u64, 1, 2] { deliver(mut c, s, 10, s) }
+    let d = c.due(10, 2)
+    assert d.len() == 2 && d[0].seq == 1 && d[1].seq == 2
+    assert c.due(10, 9).len() == 3
+    assert !c.is_spent(d[0])
+    deliver(mut c, 9, 10, 1)
+    assert c.is_spent(c.due(10, 1)[0])
+    assert c.room() == 1
+}
+
+/// Draws an event about a small set of messages.
+priv fn draw(mut t: std.Tape, lease: u64) -> Event {
+    let seq = t.pick(6) + 1
+    match t.pick(5) {
+        0 | 1 => .Deliver { lease, deadline: t.pick(50), cursor: t.pick(9), items: [Delivered { seq, addr: seq }, Delivered { seq: seq + 1, addr: 3 }] },
+        2 => .Settle { seqs: [seq] },
+        3 => .Release { seq, at: t.pick(50) },
+        _ => .Extend { seqs: [seq, seq + 1], deadline: t.pick(50) },
+    }
+}
+
+priv fn same(mut a: Consumer, mut b: Consumer) -> bool {
+    if a.cursor != b.cursor || a.pending.len() != b.pending.len() { return false }
+    for p in a.pending.values_view() {
+        let .Some(q) = b.pending.lookup(p.seq) else { return false }
+        if p.lease != q.lease || p.deadline != q.deadline || p.attempts != q.attempts || p.addr != q.addr { return false }
+    }
+    for now in 0..60 {
+        if a.due(now, 99).len() != b.due(now, 99).len() { return false }
+    }
+    true
+}
+
+test "a log of events and a snapshot rebuild the same state" (seed: u64, mut t: std.Tape) {
+    let live = sample(3)
+    let replayed = sample(3)
+    for i in 0..40 {
+        let e = draw(mut t, i + 1)
+        live.apply(e)
+        let b = std.bytes.Bytes.new()
+        e.encode(mut b)
+        let .Some(back) = Event.decode(b) else { assert false; return }
+        replayed.apply(back)
+        if t.pick(8) == 0 {
+            let s = std.bytes.Bytes.new()
+            replayed.encode(mut s)
+            let r = std.bytes.Reader.new(s)
+            let .Some(c) = Consumer.decode(mut r) else { assert false; return }
+            assert r.is_empty()
+            replayed = c
+        }
+    }
+    assert same(mut live, mut replayed)
+}
+
+test "a due message is never hidden by the shortcut" (seed: u64, mut t: std.Tape) {
+    let c = sample(0)
+    for i in 0..40 {
+        c.apply(draw(mut t, i + 1))
+        let now = t.pick(60)
+        let want: u64 = 0
+        for p in c.pending.values_view() { if p.deadline <= now { want += 1 } }
+        assert c.due(now, 99).len() == want
+    }
+}
+
+test "damaged events are refused" {
+    assert Event.decode([]) is .None
+    assert Event.decode([9]) is .None
+    assert Event.decode([2, 0]) is .None
+    assert Event.decode([5, 1, 2]) is .None
+}
+
+test "consumers come and go by events" {
+    let all: Map<str, Consumer> = Map.new()
+    apply_event(mut all, "w", .Create { config: sample(0).config, cursor: 5 })
+    apply_event(mut all, "w", .Deliver { lease: 1, deadline: 9, cursor: 6, items: [Delivered { seq: 5, addr: 0 }] })
+    apply_event(mut all, "nobody", .Settle { seqs: [5] })
+    let .Some(c) = all.get_view("w") else { assert false; return }
+    assert c.pending.len() == 1
+    let b = std.bytes.Bytes.new()
+    Event.Restore { consumer: sample(7) }.encode(mut b)
+    let .Some(e) = Event.decode(b) else { assert false; return }
+    apply_event(mut all, "x", move e)
+    assert all.len() == 2
+    apply_event(mut all, "w", .Delete)
+    assert all.len() == 1 && all.contains("x")
+    apply_event(mut all, "", .Reset)
+    assert all.is_empty()
+}

@@ -1,0 +1,39 @@
+#!/bin/sh
+# Breaks a copy of the stream code in one way at a time and expects the power-cut tests to notice.
+# A test suite that passes with the flush removed would prove nothing about the flush.
+set -u
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+bad=0
+
+mutant() { # name, file, text to replace, replacement
+  dir="$work/$1"
+  mkdir "$dir" && cp -R core server workspace.blood "$dir/"
+  sed -i.orig 's/members: .*/members: ["core", "server"]/' "$dir/workspace.blood"
+  python3 - "$dir/$2" "$3" "$4" <<'PY' || exit 2
+import sys
+path, old, new = sys.argv[1:]
+text = open(path).read()
+if text.count(old) != 1:
+    sys.exit(f"{path}: expected the text once: {old}")
+open(path, "w").write(text.replace(old, new))
+PY
+  (cd "$dir" && blood test --db "$dir/.db" server -k cut --shrink-probes 0 >log 2>&1; echo $? >code) &
+}
+
+mutant no-flush server/stream.blood 'if wait { sync_file(s.active)? }' ''
+mutant split-batches server/stream.blood 'if !r.more() {' 'if true {'
+mutant no-checksum server/stream.blood 'if !r.intact(b) { break }' ''
+mutant roll-without-flush server/stream.blood 'sync_file(s.active)?
+        write_index(mut s)' 'write_index(mut s)'
+wait
+for dir in "$work"/*/; do
+  name=$(basename "$dir")
+  if grep -q 'refused=0' "$dir/log" && grep -q 'fail cases' "$dir/log"; then
+    echo "caught   $name"
+  else
+    echo "MISSED   $name"; tail -5 "$dir/log"; bad=1
+  fi
+done
+exit $bad

@@ -1,0 +1,51 @@
+namespace bloodstream
+
+priv fn m(f: str, s: str) -> bool { matches(f, s) }
+
+test "subjects are dotted printable tokens" {
+    assert is_subject("runs.42.tool")
+    assert is_subject("a")
+    assert !is_subject("")
+    assert !is_subject(".a")
+    assert !is_subject("a.")
+    assert !is_subject("a..b")
+    assert !is_subject("a b")
+    assert !is_subject("a.*")
+    assert !is_subject("$$dead.x")
+}
+
+test "filters hold whole wildcards only" {
+    assert is_filter("runs.*.tool")
+    assert is_filter("runs.>")
+    assert is_filter(">")
+    assert is_filter("$$dead.>")
+    assert !is_filter("runs.>.tool")
+    assert !is_filter("runs.4*")
+    assert !is_filter("runs.a>")
+}
+
+test "matching follows the tokens" {
+    assert m("runs.*.tool", "runs.42.tool")
+    assert !m("runs.*.tool", "runs.42.tool.x")
+    assert !m("runs.*.tool", "runs.42")
+    assert m("runs.>", "runs.42")
+    assert m("runs.>", "runs.42.tool")
+    assert !m("runs.>", "runs")
+    assert !m("runs.>", "runsx.1")
+    assert m("a.b", "a.b")
+    assert !m("a.b", "a.bc")
+    assert !m("a.b", "a")
+    assert m(">", "a.b.c")
+    assert !m(">", "$$dead.w.a")
+    assert !m("*.w.a", "$$dead.w.a")
+    assert m("$$dead.>", "$$dead.w.a")
+}
+
+test "names are safe as directory names" {
+    assert is_name("agent-runs_2")
+    assert !is_name("..")
+    assert !is_name("a/b")
+    assert !is_name("A")
+    assert !is_name("")
+    assert !is_name("-rf")
+}

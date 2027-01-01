@@ -1,0 +1,185 @@
+/// The protocol: length-prefixed frames over TCP, all integers little-endian.
+///
+/// `len: u32` (bytes after this field), `corr: u32`, `op: u8`, body. The client picks `corr` and
+/// the reply carries it back. Requests can be pipelined, and a reply may overtake an earlier one
+/// that is waiting for messages. docs/protocol.md describes every body.
+namespace bloodstream
+
+pub const PROTOCOL_VERSION: u16 = 1
+pub const DEFAULT_PORT: u16 = 7433
+
+/// Bytes before the body: `len`, `corr` and `op`.
+pub const FRAME_HEADER: u64 = 9
+/// Longest frame that the server reads, as counted by `len`.
+pub const MAX_FRAME: u64 = 16_777_216
+/// Most messages in one publish request.
+pub const MAX_BATCH: u64 = 65_536
+
+pub const OP_HELLO: u8 = 1
+pub const OP_STREAM_CREATE: u8 = 2
+pub const OP_STREAM_DELETE: u8 = 3
+pub const OP_INFO: u8 = 4
+pub const OP_PUBLISH: u8 = 5
+pub const OP_FETCH: u8 = 6
+pub const OP_HISTORY: u8 = 7
+pub const OP_FORK: u8 = 8
+pub const OP_CONSUMER_CREATE: u8 = 9
+pub const OP_CONSUMER_DELETE: u8 = 10
+pub const OP_PULL: u8 = 11
+pub const OP_SETTLE: u8 = 12
+/// Set in the `op` of a reply.
+pub const OP_REPLY: u8 = 128
+/// The `op` of a refusal: `code: u16`, then a text.
+pub const OP_ERROR: u8 = 255
+
+/// In a publish request: the next field is the last sequence number that the stream must have.
+pub const EXPECT_STREAM: u8 = 1
+/// The same for the subject of the first message. 0 means that the subject must be new.
+pub const EXPECT_SUBJECT: u8 = 2
+/// Leases to settle in the same commit follow.
+pub const WITH_SETTLE: u8 = 4
+
+/// Where reading starts: at a sequence number, at a time in microseconds, or after the last message.
+pub const START_SEQ: u8 = 0
+pub const START_TIME: u8 = 1
+pub const START_NEW: u8 = 2
+
+pub const SETTLE_DONE: u8 = 1
+pub const SETTLE_RETRY: u8 = 2
+pub const SETTLE_EXTEND: u8 = 3
+
+/// Why the server refused a request.
+@derive(Copy, Eq)
+pub enum Code {
+    BadRequest
+    Unauthorized
+    NotFound
+    Exists
+    /// The stream or the subject has moved on from what the publisher expected.
+    Conflict
+    /// A lease in the commit belongs to another worker by now. Nothing was written.
+    LeaseLost
+    TooLarge
+    /// The disk refused. The stream stays closed until the server restarts.
+    Storage
+    Unknown
+}
+
+/// The number of `c` on the wire.
+pub fn Code.number(c: Code) -> u16 {
+    match c {
+        .BadRequest => 1, .Unauthorized => 2, .NotFound => 3, .Exists => 4, .Conflict => 5,
+        .LeaseLost => 6, .TooLarge => 7, .Storage => 8, .Unknown => 0,
+    }
+}
+
+/// The code with this number.
+pub fn Code.from_number(n: u16) -> Code {
+    match n {
+        1 => .BadRequest, 2 => .Unauthorized, 3 => .NotFound, 4 => .Exists, 5 => .Conflict,
+        6 => .LeaseLost, 7 => .TooLarge, 8 => .Storage, _ => .Unknown,
+    }
+}
+
+/// A word for `c`, for messages and logs.
+pub fn Code.name(c: Code) -> str {
+    match c {
+        .BadRequest => "bad request", .Unauthorized => "unauthorized", .NotFound => "not found",
+        .Exists => "already exists", .Conflict => "conflict", .LeaseLost => "lease lost",
+        .TooLarge => "too large", .Storage => "storage failure", .Unknown => "unknown error",
+    }
+}
+
+/// How a stream keeps its messages. Zero means no limit, or the default for `segment_bytes`.
+@derive(Copy)
+pub struct StreamConfig {
+    /// Drop the oldest segments while the log is larger than this.
+    pub retain_bytes: u64 = 0
+    /// Drop segments whose last message is older than this.
+    pub retain_ms: u64 = 0
+    /// Size at which a new segment starts.
+    pub segment_bytes: u64 = 268_435_456
+    /// How long a message id is remembered, at least.
+    pub dedupe_ms: u64 = 120_000
+}
+
+/// One message of a publish request, as positions in the request.
+@derive(Copy)
+pub struct Entry {
+    pub subject: std.bytes.Span
+    pub id: std.bytes.Span
+    pub payload: std.bytes.Span
+}
+
+/// Starts a frame and returns its place, for `end_frame`.
+pub fn begin_frame(mut out: std.bytes.Bytes, corr: u32, op: u8) -> u64 {
+    let at = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(corr)
+    out.push_byte(op)
+    at
+}
+
+/// Fills in the length of the frame that began at `at`.
+pub fn end_frame(mut out: std.bytes.Bytes, at: u64) {
+    let len = out.len() - at - 4
+    out.put_u32_le(at, len.to_u32())
+}
+
+/// Appends a name or another text of at most 255 bytes, after its length in one byte.
+pub fn push_short(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte(s.len().to_u8())
+    out.push_bytes(s)
+}
+
+/// Reads what `push_short` wrote.
+pub fn take_short(mut r: std.bytes.Reader) -> Option<[u8]> from { r } {
+    let n = r.u8()?.to_u64()
+    r.take(n)
+}
+
+/// Appends one message of a publish request.
+pub fn push_entry(mut out: std.bytes.Bytes, subject: [u8], id: [u8], payload: [u8]) {
+    out.push_u16_le(subject.len().to_u16())
+    out.push_u16_le(id.len().to_u16())
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(subject)
+    out.push_bytes(id)
+    out.push_bytes(payload)
+}
+
+/// Reads the shape of one message at `at`, or `None` if the request ends inside it.
+pub fn entry_at(b: [u8], at: u64) -> Option<Entry> {
+    if b.len() - at < 8 { return .None }
+    let head = std.bytes.load_u64_le(b, at)
+    let s = head & 65535
+    let i = (head >> 16) & 65535
+    let p = head >> 32
+    if b.len() - at - 8 < s + i + p { return .None }
+    let start = (at + 8).to_u32()
+    .Some(Entry {
+        subject: std.bytes.Span { off: start, len: s.to_u32() },
+        id: std.bytes.Span { off: start + s.to_u32(), len: i.to_u32() },
+        payload: std.bytes.Span { off: start + (s + i).to_u32(), len: p.to_u32() },
+    })
+}
+
+/// The position after `e`.
+pub fn Entry.end(e: Entry) -> u64 {
+    e.payload.off.to_u64() + e.payload.len.to_u64()
+}
+
+/// The bytes that `s` names in `b`.
+pub fn cut(b: [u8], s: std.bytes.Span) -> [u8] from { b } {
+    let at = s.off.to_u64()
+    b[at..at + s.len.to_u64()]
+}
+
+/// The length of the whole frame at `at`, `Some(0)` if it has not arrived in full, or `None` if
+/// its length is not allowed.
+pub fn frame_len(b: [u8], at: u64, most: u64) -> Option<u64> {
+    if b.len() - at < 4 { return .Some(0) }
+    let n = std.bytes.load_u32_le(b, at).to_u64()
+    if n < FRAME_HEADER - 4 || n > most { return .None }
+    if b.len() - at < n + 4 { .Some(0) } else { .Some(n + 4) }
+}

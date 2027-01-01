@@ -1,0 +1,140 @@
+/// The record: one format on disk and on the wire.
+///
+/// | at | size | field |
+/// |---:|---:|---|
+/// | 0 | 4 | `len`, the whole record with this header |
+/// | 4 | 4 | `crc`, CRC-32 (IEEE) of bytes `8..len` |
+/// | 8 | 8 | `seq`, 1 for the first message of a stream |
+/// | 16 | 8 | `time`, microseconds since 1970, set by the server |
+/// | 24 | 8 | `prev`, address plus one of the previous record of this subject; 0 for none |
+/// | 32 | 1 | `kind` |
+/// | 33 | 1 | `flags`, bit 0: the next record belongs to the same atomic batch |
+/// | 34 | 2 | subject length |
+/// | 36 | 2 | message id length |
+/// | 38 | 2 | zero |
+/// | 40 | | subject, message id, payload |
+///
+/// Integers are little-endian. An address is a byte position in the stream's log, counted across
+/// all of its segments, and it never changes. `prev` makes every subject a linked list through the log.
+namespace bloodstream
+
+/// Bytes before the subject.
+pub const HEADER_LEN: u64 = 40
+/// Longest message id, in bytes.
+pub const MAX_ID: u64 = 255
+/// Longest payload, in bytes.
+pub const MAX_PAYLOAD: u64 = 8_388_608
+/// Longest record. Control records stay below it too.
+pub const MAX_RECORD: u64 = 8_389_632
+
+/// A message. It has a sequence number of its own.
+pub const KIND_MESSAGE: u8 = 1
+/// Work-queue events, kept out of every reader's sight. `seq` is that of the last message before it.
+pub const KIND_CONTROL: u8 = 2
+/// Starts a subject at a record of another one: the payload is empty and `prev` is the fork point.
+/// Its `seq` is the sequence number of that record.
+pub const KIND_FORK: u8 = 3
+
+/// The next record belongs to the same batch. A batch is kept or dropped as a whole.
+pub const FLAG_MORE: u8 = 1
+
+/// Where the parts of a record are in the buffer it was parsed from.
+@derive(Copy)
+pub struct Record {
+    pub at: u64
+    pub len: u64
+    pub seq: u64
+    pub time: u64
+    pub prev: u64
+    pub kind: u8
+    pub flags: u8
+    pub subject_len: u64
+    pub id_len: u64
+}
+
+/// What `parse` found.
+@derive(Copy)
+pub enum Parsed {
+    Whole(Record)
+    /// The buffer ends first: `need` bytes from the start of the record would be enough to go on.
+    Short { need: u64 }
+    /// These bytes are not a record.
+    Bad
+}
+
+/// Reads the record at `at`, checking its shape but not its checksum.
+pub fn parse(b: [u8], at: u64) -> Parsed {
+    let have = b.len() - at
+    if have < 4 { return .Short { need: HEADER_LEN } }
+    let len = std.bytes.load_u32_le(b, at).to_u64()
+    if len < HEADER_LEN || len > MAX_RECORD { return .Bad }
+    if have < HEADER_LEN { return .Short { need: HEADER_LEN } }
+    let word = std.bytes.load_u64_le(b, at + 32)
+    let kind = (word & 255).to_u8()
+    let flags = ((word >> 8) & 255).to_u8()
+    let subject_len = (word >> 16) & 65535
+    let id_len = (word >> 32) & 65535
+    if kind == 0 || kind > KIND_FORK || flags > FLAG_MORE || word >> 48 != 0 { return .Bad }
+    if HEADER_LEN + subject_len + id_len > len { return .Bad }
+    if have < len { return .Short { need: len } }
+    .Whole(Record {
+        at, len, kind, flags, subject_len, id_len,
+        seq: std.bytes.load_u64_le(b, at + 8),
+        time: std.bytes.load_u64_le(b, at + 16),
+        prev: std.bytes.load_u64_le(b, at + 24),
+    })
+}
+
+/// Whether the checksum of `r`, parsed from `b`, holds.
+pub fn Record.intact(r: Record, b: [u8]) -> bool {
+    std.hash.crc32(b[r.at + 8..r.at + r.len]) == std.bytes.load_u32_le(b, r.at + 4)
+}
+
+/// The subject of `r`, parsed from `b`.
+pub fn Record.subject(r: Record, b: [u8]) -> [u8] from { b } {
+    let s = r.at + HEADER_LEN
+    b[s..s + r.subject_len]
+}
+
+/// The message id of `r`, empty if it has none.
+pub fn Record.id(r: Record, b: [u8]) -> [u8] from { b } {
+    let s = r.at + HEADER_LEN + r.subject_len
+    b[s..s + r.id_len]
+}
+
+/// The payload of `r`.
+pub fn Record.payload(r: Record, b: [u8]) -> [u8] from { b } {
+    b[r.at + HEADER_LEN + r.subject_len + r.id_len..r.at + r.len]
+}
+
+/// Whether the next record belongs to the same batch.
+pub fn Record.more(r: Record) -> bool { r.flags & FLAG_MORE != 0 }
+
+/// What the server decides about a record.
+@derive(Copy)
+pub struct Stamp {
+    pub seq: u64
+    pub time: u64
+    pub prev: u64
+    pub kind: u8 = KIND_MESSAGE
+    pub more: bool = false
+}
+
+/// Appends one record to `out` and returns its length. The caller has checked the limits.
+pub fn push_record(mut out: std.bytes.Bytes, s: Stamp, subject: [u8], id: [u8], payload: [u8]) -> u64 {
+    let at = out.len()
+    let len = HEADER_LEN + subject.len() + id.len() + payload.len()
+    let more: u64 = if s.more { 256 } else { 0 }
+    out.reserve(len)
+    out.push_u64_le(len)
+    out.push_u64_le(s.seq)
+    out.push_u64_le(s.time)
+    out.push_u64_le(s.prev)
+    out.push_u64_le(s.kind.to_u64() | more | (subject.len() << 16) | (id.len() << 32))
+    out.push_bytes(subject)
+    out.push_bytes(id)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[at + 8..at + len])
+    out.put_u32_le(at + 4, crc)
+    len
+}

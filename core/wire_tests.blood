@@ -1,0 +1,29 @@
+namespace bloodstream
+
+test "a frame is found once it is whole" {
+    let b = std.bytes.Bytes.new()
+    let at = begin_frame(mut b, 7, OP_INFO)
+    push_short(mut b, "runs")
+    end_frame(mut b, at)
+    for cut in 0..b.len() { assert frame_len(b.view_of()[0..cut], 0, 100) == .Some(0) }
+    assert frame_len(b, 0, 100) == .Some(b.len())
+    assert frame_len(b, 0, 9) is .None
+    assert frame_len([0, 0, 0, 0], 0, 100) is .None
+}
+
+test "entries come back and cuts are refused" {
+    let b = std.bytes.Bytes.new()
+    push_entry(mut b, "a.b", "k", "pay")
+    push_entry(mut b, "c", "", "")
+    let .Some(e) = entry_at(b, 0) else { assert false; return }
+    assert std.bytes.eq(cut(b, e.subject), "a.b")
+    assert std.bytes.eq(cut(b, e.id), "k")
+    assert std.bytes.eq(cut(b, e.payload), "pay")
+    let .Some(f) = entry_at(b, e.end()) else { assert false; return }
+    assert f.end() == b.len()
+    for n in 0..e.end() { assert entry_at(b.view_of()[0..n], 0) is .None }
+}
+
+test "codes keep their numbers" {
+    for n in 0u16..9 { assert Code.from_number(n).number() == n }
+}
