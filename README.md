@@ -108,7 +108,7 @@ That is testing, not proof. `kill -9` and a simulated disk are not a real power 
 
 - The members of a cluster cannot be changed while it runs.
 - One thread does the work of all streams, and a stream lives on one server and its copies. There are no partitions.
-- The heads of all subjects and the recent message ids are kept in memory, about 115 bytes for each.
+- The heads of all subjects and the recent message ids are kept in memory, about 115 bytes for each. `--max-keys` and `--max-buffers` bound what clients can use up.
 - No TLS in the server itself. There is a [tested setup](docs/operations.md#tls) with HAProxy.
 - Linux on x86-64 and macOS on arm64.
 - At most 8 MiB in one message, 16 MiB in one request.

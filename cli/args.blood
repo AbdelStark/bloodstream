@@ -88,6 +88,8 @@ pub struct Serve {
     pub max_streams: u64
     @cli.Command(help: "refuse to publish above this size of all logs; 0 for no limit", default: "0")
     pub max_bytes: u64
+    @cli.Command(help: "refuse new subjects, message ids and queues above this number of them, which memory has to hold; 0 for no limit", default: "0")
+    pub max_keys: u64
 }
 
 @derive(cli.Command)

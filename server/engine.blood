@@ -176,6 +176,8 @@ pub struct Engine {
     priv mend_at: u64
     /// Bytes that the connections of clients hold. The loop counts them anew in each round.
     pub buffered: u64
+    /// `Stream.keys` of all streams, counted at the end of each round.
+    pub keys: u64
 }
 
 /// What a server allows itself.
@@ -184,6 +186,9 @@ pub struct Limits {
     pub max_streams: u64 = 1024
     /// Bytes of all logs together. Publishing stops there, and reading goes on. 0 for no limit.
     pub max_bytes: u64 = 0
+    /// Subjects, remembered message ids and consumers of all streams together, which the memory has to
+    /// hold. Above it nothing new is taken. 0 for no limit.
+    pub max_keys: u64 = 0
     /// Bytes that the connections of clients may hold together. From half of it on answers are short,
     /// and above it the clients that hold the most are disconnected.
     pub max_buffers: u64 = 268_435_456
@@ -238,7 +243,7 @@ pub fn open_engine(move o: Setup, now: u64, mono: u64 = 0) -> Engine
     let e = Engine {
         dir: dir.clone(), sync, grants: o.grants, topics: [], damaged: [], next_id: 1, orphans: [], watchers: [], version: now,
         replicas: o.replicas, limits: o.limits, lineage,
-        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0, round: Round {}, mend_at: 0, buffered: 0,
+        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0, round: Round {}, mend_at: 0, buffered: 0, keys: 0,
     }
     if e.cluster is .Some(c) { e.lineage.id = c.file.id.clone() }
     for d in std.sys.Fs.list("$dir/streams")? {
@@ -421,6 +426,17 @@ priv fn dispatch(mut e: Engine, mut c: Conn, slot: u64, corr: u32, op: u8, b: [u
     if writes {
         let most = e.limits.max_bytes
         if op == bloodstream.OP_PUBLISH && most != 0 && e.bytes() >= most { fail refuse(.Full, "the server keeps $most bytes at most") }
+        if e.limits.max_keys != 0 && e.keys >= e.limits.max_keys {
+            let s: view Stream = e.topics[i].stream
+            let more = match op {
+                bloodstream.OP_PUBLISH => brings_new(s, b, r),
+                bloodstream.OP_FORK => true,
+                // Workers create their queue at each start, and hear that it exists.
+                bloodstream.OP_CONSUMER_CREATE => { let ahead = std.bytes.Reader.new(b[bloodstream.FRAME_HEADER + r.pos()..b.len()]); !s.consumers.contains_str(text(mut ahead)?) },
+                _ => false,
+            }
+            if more { fail refuse(.Full, "the server keeps ${e.limits.max_keys} subjects, message ids and queues at most") }
+        }
         e.topics[i].stir = true
         if !c.wrote.contains(e.topics[i].id) { c.wrote.push(e.topics[i].id) }
     }
@@ -558,6 +574,30 @@ priv fn set_limits(mut e: Engine, i: u64, config: bloodstream.StreamConfig) need
     e.version += 1
 }
 
+/// Whether the request to publish at `start` in `b` has a subject or an id that the stream does not know.
+/// One that cannot be read is left to `publish`.
+priv fn brings_new(s: Stream, b: [u8], start: std.bytes.Reader) -> bool {
+    let at = start.pos()
+    let r = std.bytes.Reader.new(b[bloodstream.FRAME_HEADER..b.len()])
+    let _ = r.take(at)
+    let found: Option<bool> = try {
+        let flags = r.u8() ?? fail bad()
+        if flags & (bloodstream.EXPECT_STREAM | bloodstream.EXPECT_SUBJECT) != 0 { let _ = r.u64_le() }
+        if flags & bloodstream.WITH_SETTLE != 0 {
+            let _ = text(mut r)?
+            let _ = take_leases(mut r)?
+        }
+        let n = (r.u32_le() ?? fail bad()).to_u64()
+        let at = bloodstream.FRAME_HEADER + r.pos()
+        for _i in 0..n {
+            let entry = bloodstream.entry_at(b, at) ?? fail bad()
+            if s.is_new(bloodstream.cut(b, entry.subject), bloodstream.cut(b, entry.id)) { break true }
+            at = entry.end()
+        } else { false }
+    }
+    found ?? false
+}
+
 priv fn publish(mut s: Stream, mut c: Conn, b: [u8], mut r: std.bytes.Reader) -> u64 fails { Refused } {
     let flags = r.u8() ?? fail bad()
     let p = Publish { flags, expect: 0, consumer: "", leases: [], entries: [] }
@@ -686,6 +726,8 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
         next = std.num.min(next, e.topics[i].wake)
     }
     for c in mut conns { release(mut c, e.topics) }
+    e.keys = 0
+    for t in e.topics { e.keys += t.stream.keys() }
     next
 }
 

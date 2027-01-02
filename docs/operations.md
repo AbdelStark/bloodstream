@@ -182,6 +182,7 @@ A snapshot of the whole file system, taken at one moment, works as well. `restor
 | `bloodstream_consumer_waiting` growing | workers are too slow, or there are none |
 | `bloodstream_round_seconds`, the slowest buckets | the disk is slow |
 | `bloodstream_requests_denied_total` growing | a wrong or old token; the log names it |
+| `bloodstream_keys` against `bloodstream_max_keys` | new subjects and ids are refused at the limit |
 | `bloodstream_stream_bytes` together against `bloodstream_max_bytes` | publishing stops at the limit |
 | free space of the disk, from the system | see below |
 
@@ -193,6 +194,7 @@ Delivered messages of a work queue that failed `max_deliver` times are in `$dead
 |---|---:|---|
 | `--max-connections` | 4096 | more are closed at once. On Linux it is at most half of the open files that the system allows, so raise `LimitNOFILE` with it |
 | `--max-buffers` | 256 MiB | memory for requests and answers under way, of all clients together. From half of it on answers have at most 64 KiB, or one message. Above it the clients that hold the most are disconnected |
+| `--max-keys` | none | subjects, remembered message ids and queues of all streams, which the memory has to hold. Above it new ones are refused. Set it if clients make up subjects, as with one for each run of an agent |
 | `--idle-seconds` | never | connections without a request for that long are closed. Who waits for messages is not idle |
 | `--max-streams` | 1024 | |
 | `--max-bytes` | none | publishing is refused above this size of all logs, and reading goes on. Set it below the size of the disk |
@@ -217,5 +219,7 @@ A client that takes nothing of an answer for a minute, or does not finish a requ
 ## Upgrades
 
 Until version 1.0 a release may need a change in clients or in the command line, and the [changelog](../CHANGELOG.md) says so. Data that a released version has written can be read by every later one, and a test holds on to a directory from the first release. Going back to an older version is not promised. Upgrade the followers first, then the primary.
+
+In a cluster replace one member after the other, and wait until `/readyz` of each says 200 before the next. A member that gets a `SIGTERM` as the primary hands over first, so clients wait for a fraction of a second. The chart does it this way by itself, and a test in CI upgrades it while a client publishes. On AWS you [replace the machines](../deploy/terraform/aws/README.md) one by one.
 
 `SIGTERM` commits, flushes and ends the server, usually within milliseconds.

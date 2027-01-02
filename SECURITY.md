@@ -13,7 +13,8 @@ What the server does:
 What it does not do:
 
 - There is no TLS. On a network that others can read, tokens and messages can be read too. Use the [proxy setup](docs/operations.md#tls) or a private network.
-- It does not limit the rate of requests, or the memory for subjects: a client that may write can fill both with subjects of its own. `--max-bytes` puts a bound on it.
+- It does not limit the rate of requests of a client.
+- Without `--max-keys` and `--max-bytes` a client that may write can fill the memory with subjects of its own, and the disk. The chart and the Terraform module set both.
 - `/metrics`, `/healthz` and `/readyz` need no token and show the names of streams and consumers.
 - It does not encrypt files. Use an encrypted disk.
 - Nobody outside of the project has audited it.

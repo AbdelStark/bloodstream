@@ -93,6 +93,14 @@ The same questions as for a member that does not catch up.
 3. Or make the disk larger on every member, one after the other, and then raise `--max-bytes`.
 4. `removed/` in the data directory keeps deleted streams for a day, and `.torn` files next to segments can be deleted.
 
+## Too many subjects or message ids
+
+**At 100 % of `--max-keys` new subjects, new message ids and new queues are refused with `full`. Known subjects without ids, reading and work go on.**
+
+1. Which stream has them? `bloodstream_stream_subjects` in the dashboard, or `bloodstream info`. If it is not the subjects, it is the ids: each is kept for one to two times `dedupe_ms` of its stream, and goes by itself.
+2. A subject goes when its last message does. Set a limit: `bloodstream change events --retain-ms 2592000000`.
+3. Or raise `--max-keys`. A million needs about 115 MB of memory.
+
 ## Too many connections
 
 **New clients are turned away.**

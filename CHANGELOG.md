@@ -13,6 +13,7 @@
 - After a failed write, for example on a full disk, a server opens the stream again by itself once writing works. Before, it needed a restart.
 - Fixed: after a failed flush and a restart, the end of the log could be taken for stored although only the memory of the system had it. A loss of power could then take it away again. It was never confirmed, but what came after it was. Now it is written and flushed once more.
 - `--max-buffers` limits the memory for requests and answers under way, 256 MiB by default. Before, a few dozen clients that asked for much and read nothing could use up the memory of the machine. Clients that are stuck for a minute are disconnected, and with `--idle-seconds` idle ones too. The metrics `connections_dropped_total`, `buffered_bytes` and `max_buffers` and an alert show it.
+- `--max-keys` limits the subjects, message ids and queues that the memory has to hold, with metrics `keys` and `max_keys` and an alert. The chart sets it to four million, and the Terraform module to what half of the memory holds.
 - Connections use at most half of the files that the system allows, so that the logs keep theirs. Without a free file the server no longer runs in circles.
 - `bloodstream change` and `change_stream` in the clients: new limits for a stream that exists.
 - Limits are kept more exactly. The files of a stream with `retain_bytes` have at most a quarter of that size, and a file ends when it is older than `retain_ms`. Before, a stream with a small limit or little traffic kept up to 256 MiB more than asked.

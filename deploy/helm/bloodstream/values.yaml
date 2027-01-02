@@ -65,6 +65,9 @@ server:
   # Bytes that connections may hold together for requests and answers under way. Above it the clients that hold
   # the most are disconnected. Keep it below half of resources.limits.memory.
   maxBuffers: 268435456
+  # Subjects, remembered message ids and queues of all streams. Four million of them need about 460 MiB, so
+  # raise it together with resources.limits.memory. Above it new ones are refused. 0 for no limit.
+  maxKeys: 4000000
   # Connections without a request for this many seconds are closed. 0 for never.
   idleSeconds: 0
   maxStreams: 1024

@@ -105,7 +105,7 @@ priv fn run_server(a: Serve)
         token_file: a.tokens.clone(), follow: a.follow.clone(), follow_token: std.sys.Env.var("BLOODSTREAM_FOLLOW_TOKEN") ?? "",
         replicas: a.replicas, max_connections: a.max_connections, idle_ms: a.idle_seconds.saturating_mul(1000), once: false,
         metrics: if a.metrics.is_empty() { .None } else { .Some(address_of(a.metrics)?) },
-        limits: bloodstream.server.Limits { max_streams: a.max_streams, max_bytes: a.max_bytes, max_buffers: std.num.max(a.max_buffers, 67_108_864) },
+        limits: bloodstream.server.Limits { max_streams: a.max_streams, max_bytes: a.max_bytes, max_keys: a.max_keys, max_buffers: std.num.max(a.max_buffers, 67_108_864) },
     }) catch {
         bloodstream.server.Stopped { why } => fail Problem { text: why },
         Problem { text } => fail Problem { text },

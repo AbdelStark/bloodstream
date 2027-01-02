@@ -65,6 +65,14 @@ groups:
           summary: The logs of {{ $labels.instance }} use {{ $value | humanizePercentage }} of --max-bytes.
           description: Publishing is refused at 100 %. Set a retention, delete streams, or use a larger disk and raise the limit.
           runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#the-disk-is-nearly-full
+      - alert: BloodstreamManyKeys
+        expr: bloodstream_keys / (bloodstream_max_keys > 0) > 0.85
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} holds {{ $value | humanizePercentage }} of --max-keys subjects and message ids."
+          description: New subjects and ids are refused at 100 %. Set a retention, or raise the limit if there is memory.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#too-many-subjects-or-message-ids
       - alert: BloodstreamConnectionsNearLimit
         expr: bloodstream_connections / bloodstream_max_connections > 0.9 or increase(bloodstream_connections_rejected_total[5m]) > 0
         for: 5m

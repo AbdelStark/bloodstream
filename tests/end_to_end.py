@@ -393,6 +393,24 @@ def test_memory_of_connections():
         assert dropped > 0, text
 
 
+def test_limit_of_keys():
+    with Server("--max-keys", "100") as s, s.client() as c:
+        c.create_stream("a", dedupe_ms=1000)
+        c.create_consumer("a", "old")
+        for n in range(50):
+            c.publish("a", f"s.{n}", b"x", id=f"i{n}")
+        refused("full", c.publish, "a", "new", b"x")
+        refused("full", c.publish, "a", "s.1", b"x", id="new")
+        refused("full", c.fork, "a", "s.1", "s.fork")
+        refused("full", c.create_consumer, "a", "w")
+        refused("already exists", c.create_consumer, "a", "old")
+        # What takes no more memory goes on: a known subject, and a repetition.
+        assert c.publish("a", "s.1", b"x") == 51
+        assert c.publish("a", "s.2", b"x", id="i2") == 3
+        # Ids are forgotten after their time, and then there is room.
+        until(lambda: c.publish("a", "new", b"x"), "room for a new subject")
+
+
 def test_idle_clients():
     with Server("--idle-seconds", "1") as s:
         quiet, waiting = s.client(), s.client()

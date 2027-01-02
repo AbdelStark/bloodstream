@@ -413,6 +413,14 @@ pub fn Stream.bytes(s: Stream) -> u64 {
     s.segments[s.segments.len() - 1].end() - s.segments[0].base
 }
 
+/// What the stream keeps in memory for each of: a subject, a message id, a consumer.
+pub fn Stream.keys(s: Stream) -> u64 { s.subjects.len() + s.ids.len() + s.ids_before.len() + s.consumers.len() }
+
+/// Whether `subject` is new, or the id is, so that storing the message takes memory for good.
+pub fn Stream.is_new(s: Stream, subject: [u8], id: [u8]) -> bool {
+    (id.len() > 0 && known_id(s, id) is .None) || s.subjects.index_of_slice_opt(subject) is .None
+}
+
 /// Moves the stream's clock to `now` and forgets message ids that are past their window.
 pub fn Stream.tick(mut s: Stream, now: u64) {
     s.time = std.num.max(s.time, now)
