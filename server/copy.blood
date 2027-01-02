@@ -114,7 +114,7 @@ pub fn Stream.take(mut s: Stream, piece: Piece, b: [u8], now: u64) needs { std.s
     let i = s.segments.len() - 1
     s.segments[i].len += b.len()
     s.tail_addr += b.len()
-    s.flushed = s.tail_addr
+    note_flushed(mut s)
     let oldest_id = now.saturating_sub(s.config.dedupe_ms * 1000)
     let at = if begins { SEGMENT_HEADER } else { 0 }
     while at < b.len() {

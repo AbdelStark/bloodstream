@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1, 2027-01-02
+
+- Fixed: a server that found damage in the middle of the newest segment took it for a write that was cut off by a crash. It dropped everything after that place from the log, with a warning, confirmed messages included. Now it writes down how far each log was flushed, in a file `flushed` next to the log. If the log ends before that at the next start, the stream is out of service, `verify` reports the place, and nothing is changed. A follower copies the stream again.
+
 ## 0.1.0, 2027-01-02
 
 The first version.

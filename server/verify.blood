@@ -34,6 +34,8 @@ priv fn verify_stream(dir: str, name: str) -> Checkup needs { std.sys.Fs } fails
         Damaged { what } => { c.problems.push(what); (bloodstream.StreamConfig {}, "") },
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
     }
+    // Read before the log, because the server may be writing.
+    let safe = flushed_before(dir)?
     let bases: Vec<u64> = []
     for e in std.sys.Fs.list(dir)? {
         if !e.name.ends_with(".seg") { continue }
@@ -46,13 +48,13 @@ priv fn verify_stream(dir: str, name: str) -> Checkup needs { std.sys.Fs } fails
     let next: u64 = 0
     for i in 0..bases.len() {
         let end: u64 = if i + 1 < bases.len() { bases[i + 1] } else { 0 }
-        next = verify_segment(mut c, dir, bases[i], end, next)?
+        next = verify_segment(mut c, dir, bases[i], end, next, safe)?
     }
     c
 }
 
 /// Checks one segment and answers the number that the next one must start with, 0 if unknown.
-priv fn verify_segment(mut c: Checkup, dir: str, base: u64, end: u64, expected: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn verify_segment(mut c: Checkup, dir: str, base: u64, end: u64, expected: u64, safe: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = segment_path(dir, base, "seg")
     let fd = open_file(path, .Read)?
     defer close_file(fd)
@@ -98,7 +100,8 @@ priv fn verify_segment(mut c: Checkup, dir: str, base: u64, end: u64, expected: 
     if end == 0 {
         // The end of the last segment may be half written. What is not at the end is damage.
         if whole > good { c.unfinished = whole - good }
-        if !wrong.is_empty() && whole > size { c.problems.push("$path: $wrong at byte $pos") }
+        if base + good < safe { c.problems.push("$path: damaged at byte $good. What follows was stored once, up to address $safe") }
+        else if !wrong.is_empty() && whole > size { c.problems.push("$path: $wrong at byte $pos") }
         return seq
     }
     if !wrong.is_empty() { c.problems.push("$path: $wrong at byte $pos"); return 0 }

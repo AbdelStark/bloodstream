@@ -12,7 +12,7 @@ gh attestation verify bloodstream-*.tar.gz --repo AbdelStark/bloodstream
 [deploy/bloodstream.service](../deploy/bloodstream.service) is a systemd unit with its installation steps in the first lines. The container image takes its data directory from a volume:
 
 ```sh
-docker run -d -p 127.0.0.1:7433:7433 -v bloodstream:/data ghcr.io/abdelstark/bloodstream:0.1.0
+docker run -d -p 127.0.0.1:7433:7433 -v bloodstream:/data ghcr.io/abdelstark/bloodstream:0.1.1
 ```
 
 To build it yourself you need Blood 0.0.27 and a C compiler: `blood pkg fetch && blood build --release bloodstream.cli.main -o bloodstream`.
@@ -138,7 +138,7 @@ Memory: about 115 bytes for each subject with a message in the log, about 105 by
 
 **The log says `dropped … bytes after the last whole commit`.** The server was killed while it wrote. Those bytes were never confirmed. They are kept in a `.torn` file next to the segment, which you can delete.
 
-**A stream is out of service because its files are damaged.** `bloodstream verify --dir …` names the file and the position, also while the server runs. On a follower, or if there is one, this heals itself: promote the follower, or delete the stream's directory on the follower. On a server without followers take the stream's directory from a backup.
+**A stream is out of service because its files are damaged.** `bloodstream verify --dir …` names the file and the position, also while the server runs. On a follower, or if there is one, this heals itself: promote the follower, or delete the stream's directory on the follower. On a server without followers take the stream's directory from a backup. If there is none, you can keep what comes before the damage: stop the server, copy the stream's directory to a safe place, and delete the file `flushed` in it if the damage is in the newest segment. On the next start the server drops everything from the damage on, confirmed messages included, and puts the bytes into a `.torn` file.
 
 **`is in use by another server`.** Only one process can have a data directory. Do not put it on a network file system: locks and flushes do not mean the same there.
 
