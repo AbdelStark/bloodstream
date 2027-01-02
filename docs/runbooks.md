@@ -80,7 +80,7 @@ The same questions as for a member that does not catch up.
 **At 100 % of `--max-bytes` publishing is refused with `full`. Reading goes on.**
 
 1. Which stream grows? See the dashboard, or `bloodstream info`.
-2. Set `retain_bytes` or `retain_ms` when you create streams. For one that exists already, create a new one and move the publishers.
+2. Set a limit for it: `bloodstream change events --retain-bytes 50000000000`, or `--retain-ms`. The oldest messages go within seconds, for good.
 3. Or make the disk larger on every member, one after the other, and then raise `--max-bytes`.
 4. `removed/` in the data directory keeps deleted streams for a day, and `.torn` files next to segments can be deleted.
 

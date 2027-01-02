@@ -493,7 +493,13 @@ pub fn Stream.end_commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoE
         s.unsynced = false
         note_flushed(mut s)
     }
-    if s.segments[s.segments.len() - 1].len >= s.config.segment_bytes { roll(mut s)? }
+    if s.segments[s.segments.len() - 1].len >= segment_size(s.config) { roll(mut s)? }
+}
+
+/// Only whole segments are deleted. So with a small limit for the stream they have to be small too.
+priv fn segment_size(c: bloodstream.StreamConfig) -> u64 {
+    if c.retain_bytes == 0 { return c.segment_bytes }
+    std.num.min(c.segment_bytes, std.num.max(c.retain_bytes / 4, 65_536))
 }
 
 /// Everything up to the end of the files was committed: readers may see it, now or once it is confirmed.
@@ -591,6 +597,14 @@ priv fn roll(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
         s.failed = true
         fail e
     }
+}
+
+/// Ends the active segment if its first message is older than messages are kept. Otherwise old
+/// messages of a stream with little traffic would stay until the segment is full.
+pub fn Stream.age(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last = s.segments.len() - 1
+    if s.config.retain_ms == 0 || s.failed || s.tail.len() > 0 || s.segments[last].base_seq >= s.next_seq || s.segments[last].marks.is_empty() { return }
+    if s.segments[last].marks[0].time + s.config.retain_ms * 1000 < s.time { roll(mut s)? }
 }
 
 /// Deletes the oldest segments while the limits of the stream ask for it. Answers how many went.

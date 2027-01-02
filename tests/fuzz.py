@@ -42,6 +42,7 @@ def requests(port):
     c = Recorder("127.0.0.1", port)
     c.create_stream("a", segment_bytes=65_536)
     c.create_stream("gone")
+    c.change_stream("gone", retain_bytes=1 << 20)
     c.delete_stream("gone")
     c.publish_batch("a", [bs.Draft("x.1", b"one", "id"), bs.Draft("x.2", b"two")], expect_stream=0)
     c.publish("a", "x.1", b"three", expect_subject=1)

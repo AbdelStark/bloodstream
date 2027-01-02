@@ -178,6 +178,7 @@ def test_extreme_limits():
         assert c.pull("a", "w").messages[0].payload == b"1"
         for field in ("retain_ms", "dedupe_ms"):
             refused("bad request", c.create_stream, "b", **{field: 2**64 - 1})
+            refused("bad request", c.change_stream, "a", **{field: 2**64 - 2})
         assert s.process.poll() is None
 
 
@@ -223,6 +224,43 @@ def test_retention():
         s.start()
         with s.client() as d:
             assert d.fetch("a", 1).first == f.first
+
+
+def test_change_limits():
+    with Server() as s, s.client() as c:
+        c.create_stream("a", dedupe_ms=50_000)
+        for i in range(100):
+            c.publish("a", "t", b"z" * 10_000)
+        time.sleep(1.3)
+        assert c.fetch("a", 1).first == 1
+        refused("not found", c.change_stream, "b", retain_bytes=1)
+        # The files are small because of the limit, but the first one is from before it.
+        c.change_stream("a", retain_bytes=300_000, retain_ms=86_400_000)
+        for i in range(40):
+            c.publish("a", "t", b"z" * 10_000)
+        time.sleep(1.3)
+        first = c.fetch("a", 1).first
+        assert first > 100, first
+        s.stop()
+        s.start()
+        with s.client() as d:
+            now = d.info("a")["streams"][0]
+            assert (now["retain_bytes"], now["retain_ms"]) == (300_000, 86_400_000)
+            d.change_stream("a", retain_bytes=0)
+            now = d.info("a")["streams"][0]
+            assert (now["retain_bytes"], now["retain_ms"]) == (0, 86_400_000)
+
+
+def test_old_messages_go_from_a_quiet_stream():
+    with Server() as s, s.client() as c:
+        c.create_stream("a", retain_ms=1000)
+        c.create_consumer("a", "w", lease_ms=60_000)
+        c.publish("a", "t", b"old")
+        time.sleep(4.5)
+        f = c.fetch("a", 1)
+        assert (f.first, f.messages) == (2, []), f
+        assert c.publish("a", "t", b"new") == 2
+        assert [m.payload for m in c.pull("a", "w").messages] == [b"new"]
 
 
 def test_token_and_garbage():
@@ -497,7 +535,8 @@ def test_follower():
             until(lambda: same_files(s, t), "the same files")
             assert d.info("a")["streams"][0]["consumers"][0]["pending"] == 2
             assert [m.seq for m in d.history("a", "run.1").messages] == [m.seq for m in c.history("a", "run.1").messages]
-            for call in (lambda: d.publish("a", "x"), lambda: d.create_stream("b"), lambda: d.pull("a", "w"), lambda: d.delete_stream("a")):
+            for call in (lambda: d.publish("a", "x"), lambda: d.create_stream("b"), lambda: d.pull("a", "w"), lambda: d.delete_stream("a"),
+                         lambda: d.change_stream("a", retain_ms=1)):
                 refused("follower", call)
             # New streams follow too, and each side can be restarted.
             c.create_stream("b")
@@ -513,6 +552,8 @@ def test_follower():
             with s.client() as c2:
                 c2.publish("a", "run.1", b"after the restart")
                 until(lambda: len(everything(d)) == 303, "reconnect")
+                c2.change_stream("a", retain_ms=77_000_000)
+                until(lambda: d.info("a")["streams"][0]["retain_ms"] == 77_000_000, "new limits")
                 # Deleted streams go, but the files stay for a while.
                 c2.delete_stream("b")
                 until(lambda: len(d.info()["streams"]) == 1, "deletion")

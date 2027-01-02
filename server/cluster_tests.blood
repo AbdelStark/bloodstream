@@ -41,6 +41,8 @@ struct World {
     told: u64
     /// For each node and stream, how much its readers have seen.
     shown: Map<str, u64>
+    /// For each stream, the last limit that a client was told is in force.
+    limits: Map<str, u64>
 }
 
 priv const PATIENCE: u64 = 200
@@ -227,6 +229,21 @@ priv fn drop_on(mut w: World, i: u64, stream: str) {
     request_to(mut w, i, bloodstream.OP_STREAM_DELETE, b, stream, "")
 }
 
+/// Changes a limit of a stream. Each change has a higher number than the one before.
+priv fn change_on(mut w: World, i: u64, stream: str) {
+    w.count += 1
+    let b = std.bytes.Bytes.new()
+    bloodstream.push_short(mut b, stream)
+    b.push_u64_le(bloodstream.KEEP)
+    b.push_u64_le(MANY_YEARS + w.count)
+    b.push_u64_le(bloodstream.KEEP)
+    b.push_u64_le(bloodstream.KEEP)
+    request_to(mut w, i, bloodstream.OP_STREAM_CHANGE, b, stream, "${w.count}")
+}
+
+/// So long that nothing is deleted, in milliseconds.
+priv const MANY_YEARS: u64 = 3_000_000_000_000
+
 /// Reads the answers that have left the servers.
 priv fn hear_clients(mut w: World) {
     let open: Vec<(u64, u64, u32, str, str)> = []
@@ -239,6 +256,10 @@ priv fn hear_clients(mut w: World) {
             w.facts.push(Fact { stream: q.3.clone(), seq: std.bytes.load_u64_le(c.out, 9), payload: q.4.clone() })
             w.told += 1
         } else if op == bloodstream.OP_STREAM_CREATE | bloodstream.OP_REPLY { w.made.push(q.3.clone()) }
+        else if op == bloodstream.OP_STREAM_CHANGE | bloodstream.OP_REPLY {
+            let n = MANY_YEARS + (q.4.parse_u64() ?? 0)
+            if n > (w.limits.get(q.3) ?? 0) { w.limits.insert(q.3.clone(), n) }
+        }
         w.nodes[q.0].conns[q.1].fd = -1
     }
     w.asked = open
@@ -259,7 +280,7 @@ priv fn is_whole(w: World) -> bool {
         let .Some(c) = e.cluster else { return false }
         if !c.file.joined { return false }
         for t in e.topics { if t.stream.seen.addr != t.stream.local_end() { return false } }
-        let all: Vec<str> = ["${t.stream.uid} ${t.stream.local_end()} ${t.stream.seen.addr}" for t in e.topics]
+        let all: Vec<str> = ["${t.stream.uid} ${t.stream.local_end()} ${t.stream.seen.addr} ${t.stream.config.retain_ms}" for t in e.topics]
         all.sort()
         ends.push("${c.file.term} ${listing(all)}")
     }
@@ -303,6 +324,7 @@ priv fn judge(mut w: World, mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.
             let have = all(mut e.topics[k].stream, 1, ">", 100_000)?
             if e.topics[k].stream.seen.addr < (w.shown.get("$i $uid") ?? 0) { w.nodes[i].engine = .Some(e); return "n$i showed more of $name than there is" }
             text = "$text$name:$have"
+            if e.topics[k].stream.config.retain_ms < (w.limits.get(name) ?? 0) { w.nodes[i].engine = .Some(e); return "n$i forgot the limits of $name" }
             for f in w.facts {
                 if f.stream == name && !have.contains("${f.seq} x ${f.payload}\n") { w.nodes[i].engine = .Some(e); return "n$i lost ${f.seq} ${f.payload} of $name" }
             }
@@ -318,7 +340,7 @@ priv fn judge(mut w: World, mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.
 priv fn new_world(n: u64) -> World {
     World {
         nodes: [Node { engine: .None, conns: [], frozen: false, ahead: i * 7919 } for i in 0..n], wires: [], cuts: [], slow: [], mono: 1000, gen: 0, facts: [], asked: [],
-        count: 0, made: [], doubtful: [], names: 0, told: 0, shown: Map.new(),
+        count: 0, made: [], doubtful: [], names: 0, told: 0, shown: Map.new(), limits: Map.new(),
     }
 }
 
@@ -331,6 +353,7 @@ priv fn clients_work(mut w: World, mut t: std.Tape, most: u64, mend: bool) needs
         if primary_of(w) is .Some(p) {
             if t.pick(3) == 0 { publish_to(mut w, p, "s${t.pick(some)}") }
             if t.pick(40) == 0 && w.names < 6 { let name = "s${w.names}"; make_on(mut w, p, name); w.names += 1 }
+            if t.pick(40) == 0 && w.names > 0 { change_on(mut w, p, "s${t.pick(w.names)}") }
             if t.pick(150) == 0 && w.names > 1 { drop_on(mut w, p, "s${t.pick(w.names)}") }
         }
         if mend && t.pick(25) == 0 { let i = t.pick(n); if w.nodes[i].engine is .None { boot(mut w, i)? } }

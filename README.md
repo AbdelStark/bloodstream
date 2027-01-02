@@ -95,7 +95,7 @@ The disk of this machine answers a flush in less than 0.1 ms. Many disks need fa
 - Unit and property tests for the format, the subjects and the state of the work queues.
 - Crash tests on a simulated disk, for a primary and for a follower: the power is cut at random points, writes are lost or torn, and the log must come back with everything that was confirmed and no half batch.
 - Whole clusters in a simulation: random kills, pauses, cut networks, power cuts, and lost or damaged disks, thousands of times. A [model](model/Cluster.tla) of the election rules is checked on its own.
-- `tools/mutants.sh` breaks the server in 20 ways, for example by skipping the flush or by voting twice, and fails if the crash tests do not notice.
+- `tools/mutants.sh` breaks the server in 21 ways, for example by skipping the flush or by voting twice, and fails if the crash tests do not notice.
 - Real clusters under random kills, pauses, cut connections, disk errors and empty disks, with publishers, readers and workers at work the whole time.
 - End to end tests through the Python client, which shares no code with the server. They kill the server under load, and kill primaries and promote followers, and check that no confirmed message is lost and no result appears twice.
 - Clusters on Kubernetes, in Docker Compose and on Amazon Linux, deployed with the code in [deploy](deploy), while pods, machines and volumes go away under a publishing client.

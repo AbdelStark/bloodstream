@@ -147,6 +147,33 @@ def test_rolling_restart():
         assert p.longest < 2
 
 
+def test_change_limits():
+    """New limits hold on all members, and the next primary knows them."""
+    with Cluster(3) as c:
+        c.led()
+        with c.client(timeout=5) as k:
+            k.create_stream("a")
+            k.publish("a", "x", b"1")
+            k.change_stream("a", retain_bytes=5_000_000)
+            k.change_stream("a", retain_ms=77_000_000)
+            assert limits_of(k) == (5_000_000, 77_000_000)
+        old = c.led()
+        old.stop(signal.SIGKILL)
+        assert c.led() is not old
+        with c.client(timeout=5) as k:
+            assert limits_of(k) == (5_000_000, 77_000_000)
+            k.change_stream("a", retain_bytes=0)
+        old.start()
+        for s in c.servers:
+            with s.client(timeout=5) as k:
+                until(lambda k=k: limits_of(k) == (0, 77_000_000), "the limits")
+
+
+def limits_of(k):
+    info = k.info()["streams"]
+    return (info[0]["retain_bytes"], info[0]["retain_ms"]) if info else None
+
+
 def test_new_disk():
     with web() as c:
         first = c.led()

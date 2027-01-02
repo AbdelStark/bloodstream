@@ -47,6 +47,9 @@ test("publish, read, history and fork", async (t) => {
   assert.deepEqual(h.messages.map((m) => m.seq), [2, 5]);
   assert.deepEqual((await c.history("a", "run.3", { before: h.before })).messages.map((m) => m.seq), [1]);
   assert.equal((await c.info("a")).streams[0].last_seq, 5);
+  await c.changeStream("a", { retainMs: 86_400_000 });
+  const { retain_ms, retain_bytes } = (await c.info("a")).streams[0];
+  assert.deepEqual([retain_ms, retain_bytes], [86_400_000, 0]);
   await c.deleteStream("a");
 });
 

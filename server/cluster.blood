@@ -257,7 +257,7 @@ priv fn fall_back(mut e: Engine, mut c: Cluster, now: Now) needs { std.sys.Stdio
     c.leaving = false
     c.due = now.mono + c.pause()
     forget_source(mut e)
-    for t in mut e.topics { t.doomed = .None; t.stream.gate(true) }
+    for t in mut e.topics { t.doomed = .None; t.change = .None; t.stream.gate(true) }
 }
 
 /// Numbers of requests go on, so that late answers fit to nothing.
@@ -563,7 +563,7 @@ priv fn copy_reply(mut s: Stream, addr: u64, max_bytes: u64, commit: u64, mut ou
 
 // ---- The roster
 
-/// An entry of the roster: a stream that was created and not deleted.
+/// The last entry of the roster for a stream that was created and not deleted.
 priv struct Listed { name: str, uid: str, config: bloodstream.StreamConfig }
 
 /// Everything that the roster says, confirmed or not.
@@ -583,7 +583,7 @@ priv fn read_roster(mut s: Stream) -> Vec<Listed> needs { std.sys.Fs } fails { s
     out
 }
 
-/// Adds the creation or, without `uid`, the deletion of a stream. Answers the address after it.
+/// Adds the creation or a change or, without `uid`, the deletion of a stream. Answers the address after it.
 priv fn enlist(mut s: Stream, name: str, uid: str, config: bloodstream.StreamConfig) -> u64 {
     let text = if uid.is_empty() { "" } else { std.json.encode(config_file(config, uid)) }
     let _ = push_message(mut s, name, "", text, false)
@@ -630,6 +630,27 @@ priv fn delete_listed(mut e: Engine, mut c: Conn, i: u64) fails { Refused } {
     e.topics[i].doomed = .Some(end)
     e.topics[k].stir = true
     c.wrote.push(e.topics[k].id)
+}
+
+/// Changes the limits of a stream of the cluster. An entry with the same identity replaces the earlier
+/// one, and nobody deletes anything because of it before a majority has it.
+priv fn change_listed(mut e: Engine, mut c: Conn, i: u64, config: bloodstream.StreamConfig) fails { Refused } {
+    let .Some(k) = topic_named(e, ROSTER) else { fail refuse(.Storage, "no roster") }
+    let name = e.topics[i].stream.name.clone()
+    let uid = e.topics[i].stream.uid.clone()
+    let end = enlist(mut e.topics[k].stream, name, uid, config)
+    e.topics[i].change = .Some((end, config))
+    e.topics[k].stir = true
+    c.wrote.push(e.topics[k].id)
+}
+
+/// Puts limits into force that are confirmed.
+priv fn settle_changes(mut e: Engine) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(k) = topic_named(e, ROSTER) else { return }
+    let seen = e.topics[k].stream.seen.addr
+    for i in 0..e.topics.len() {
+        if e.topics[i].change is .Some(x) { if x.0 <= seen { set_limits(mut e, i, x.1)?; e.topics[i].change = .None } }
+    }
 }
 
 /// Removes the streams whose deletion is confirmed.
@@ -986,6 +1007,7 @@ priv fn proceed(mut e: Engine, mut cl: Cluster, mut conns: Vec<Conn>, now: Now) 
                 return
             }
             bury_doomed(mut e, now)?
+            settle_changes(mut e)?
             if cl.file.stage < 3 {
                 let all = true
                 for t in e.topics { if t.stream.seen.addr < t.begun { all = false } }
@@ -1136,6 +1158,8 @@ priv fn begin(mut e: Engine, mut cl: Cluster, now: Now) needs { std.sys.Fs, std.
             // who has the best log of it, so ours must not get a new term and must not reach anyone.
             if !known { t.doomed = .Some(roster_end); t.begun = std.u64.MAX; continue }
             t.doomed = .None
+            t.change = .None
+            for x in listed { if x.uid == t.stream.uid && x.config != t.stream.config { t.change = .Some((roster_end, x.config)) } }
             t.stream.tick(now.wall)
             t.stream.next_lease = std.num.max(t.stream.next_lease, now.wall)
             t.begun = t.stream.begin_term(cl.file.term)

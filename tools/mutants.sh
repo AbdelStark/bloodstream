@@ -58,6 +58,7 @@ rule delete-at-once '{ at <= seen }' '{ true }'
 rule new-term-for-deleted 't.begun = std.u64.MAX; continue }' 't.begun = t.stream.begin_term(cl.file.term); continue }'
 rule confirm-before-listed '    if t.listed > roster || t.stream.failed { return }
 ' '' 1
+rule forget-limits 't.change = .Some((roster_end, x.config))' ''
 rule answer-after-the-fall 'for c in mut conns { if c.fd != -1 && !c.upstream &&' 'for c in mut conns { if c.fd == -7 && !c.upstream &&'
 wait
 for dir in "$work"/*/; do

@@ -257,6 +257,17 @@ pub fn Client.create_stream(mut c: Client, name: str, config: bloodstream.Stream
     let _ = c.ask(at)?
 }
 
+/// Changes the limits of a stream. `bloodstream.KEEP` leaves one as it is.
+pub fn Client.change_stream(mut c: Client, name: str, limits: bloodstream.StreamConfig) needs { std.sys.Net } fails { Failure } {
+    let at = c.begin(bloodstream.OP_STREAM_CHANGE)
+    c.short(name)?
+    c.out.push_u64_le(limits.retain_bytes)
+    c.out.push_u64_le(limits.retain_ms)
+    c.out.push_u64_le(limits.segment_bytes)
+    c.out.push_u64_le(limits.dedupe_ms)
+    let _ = c.ask(at)?
+}
+
 /// Deletes a stream and everything in it.
 pub fn Client.delete_stream(mut c: Client, name: str) needs { std.sys.Net } fails { Failure } {
     let at = c.begin(bloodstream.OP_STREAM_DELETE)

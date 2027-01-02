@@ -34,6 +34,14 @@ priv fn dispatch(move command: Command)
                 retain_bytes: a.retain_bytes, retain_ms: a.retain_ms, segment_bytes: a.segment_bytes, dedupe_ms: a.dedupe_ms,
             })?
         },
+        .Change(a) => {
+            if a.retain_bytes is .None && a.retain_ms is .None && a.segment_bytes is .None && a.dedupe_ms is .None { fail problem("say what to change, for example --retain-bytes") }
+            let c = dial(a.remote)?
+            c.change_stream(a.stream, bloodstream.StreamConfig {
+                retain_bytes: a.retain_bytes ?? bloodstream.KEEP, retain_ms: a.retain_ms ?? bloodstream.KEEP,
+                segment_bytes: a.segment_bytes ?? bloodstream.KEEP, dedupe_ms: a.dedupe_ms ?? bloodstream.KEEP,
+            })?
+        },
         .Delete(a) => {
             if !a.yes { fail problem("this deletes all messages of ${a.stream}; say --yes to go on") }
             { let c = dial(a.remote)?; c.delete_stream(a.stream)? }

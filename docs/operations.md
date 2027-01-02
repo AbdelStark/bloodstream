@@ -48,7 +48,7 @@ Start the server with `--tokens tokens.json`. After a change send it a `SIGHUP`:
 |---|---|
 | `read` | read messages and histories, see the state of streams |
 | `write` | the same, and publish, fork, create and use work queues |
-| `admin` | the same, and create and delete streams; without a list of streams also replicate and promote |
+| `admin` | the same, and create, change and delete streams; without a list of streams also replicate and promote |
 | `replica` | copy all streams, and read; for followers and backups |
 
 Clients pass their token in the environment variable `BLOODSTREAM_TOKEN` or with `--token`, which other users of the machine can see.
@@ -173,7 +173,9 @@ Delivered messages of a work queue that failed `max_deliver` times are in `$dead
 | `--max-connections` | 4096 | more are closed at once; raise `LimitNOFILE` with it |
 | `--max-streams` | 1024 | |
 | `--max-bytes` | none | publishing is refused above this size of all logs, and reading goes on. Set it below the size of the disk |
-| `retain_bytes`, `retain_ms` of a stream | none | the oldest segments are deleted |
+| `retain_bytes`, `retain_ms` of a stream | none | the oldest messages are deleted, in steps of a segment |
+
+`bloodstream change <stream> --retain-bytes … --retain-ms …` gives a stream new limits while it is in use, with 0 for none. What they ask to delete goes within seconds and cannot be brought back. Messages are deleted in whole files: with `retain_ms` a message can stay for up to twice that time, and with `retain_bytes` the files of the stream are at most a quarter of it, or 64 KiB.
 
 Memory: about 115 bytes for each subject with a message in the log, about 105 bytes for each message id within the window of the stream (`dedupe_ms`), and a few kilobytes for each connection. Measured with short names and a million of each.
 

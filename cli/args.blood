@@ -9,6 +9,8 @@ pub enum Command {
     Serve(Serve)
     /// Create a stream.
     Create(Create)
+    /// Change the limits of a stream.
+    Change(Change)
     /// Delete a stream and all of its messages.
     Delete(Delete)
     /// Show the state of the server or of one stream.
@@ -122,6 +124,21 @@ pub struct Create {
     pub segment_bytes: u64
     @cli.Command(help: "how long a message id is remembered", default: "120000")
     pub dedupe_ms: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Change {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(help: "drop the oldest messages above this size; 0 for no limit")
+    pub retain_bytes: Option<u64>
+    @cli.Command(help: "drop messages older than this; 0 for no limit")
+    pub retain_ms: Option<u64>
+    @cli.Command(help: "size of one file of the log")
+    pub segment_bytes: Option<u64>
+    @cli.Command(help: "how long a message id is remembered")
+    pub dedupe_ms: Option<u64>
     pub remote: Remote
 }
 

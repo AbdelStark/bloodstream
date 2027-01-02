@@ -72,7 +72,7 @@ Three to nine servers can choose the primary themselves. The protocol is a relat
 
 **Logs that went apart.** A member that was the primary can have an end that nobody else has. It asks the new primary to go on from its address, with the last term and a checksum of its log. If they do not fit, the answer names the place where the two logs part, and the member cuts there. What it cuts was never confirmed.
 
-**The roster.** Which streams exist is itself a log, `$cluster`, with the name, the identity and the limits of each stream. A stream counts from the moment its entry is confirmed, and no message in it is confirmed before that. A deleted stream keeps its files until the deletion is confirmed. A primary that inherits a deletion which is not confirmed yet does not touch that stream, because the deletion can still be undone.
+**The roster.** Which streams exist is itself a log, `$cluster`, with the name, the identity and the limits of each stream. A later entry for the same stream changes its limits. A stream counts from the moment its entry is confirmed, and no message in it is confirmed before that. A deleted stream keeps its files until the deletion is confirmed. A primary that inherits a deletion which is not confirmed yet does not touch that stream, because the deletion can still be undone.
 
 **Lost disks.** The proof above needs members that do not forget. A member with an empty or a damaged disk does forget, its own votes too. So it does not vote and its copies do not count until two things are true: it has everything that the primary had when the member came back, and a majority without it has confirmed after that moment that the primary is still the primary. A cluster of three survives one lost disk at a time.
 
