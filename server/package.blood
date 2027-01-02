@@ -1,7 +1,7 @@
 /// The log on disk and the server around it.
 Package {
     name: "bloodstream_server"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Process]
     deps: [Dep { name: "bloodstream", source: .Path { path: "../core" } }]
 }

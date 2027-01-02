@@ -1,0 +1,475 @@
+/// Whole clusters in one process: the real engine on a simulated disk, with a clock and a network
+/// that the test owns. Members die, lose the net, lose power and lose their disks, and nothing that a
+/// client was told may be missing afterwards.
+namespace bloodstream.server
+
+struct Node {
+    engine: Option<Engine>
+    conns: Vec<Conn>
+    /// Paused, as a virtual machine can be. It knows nothing of the time that passes.
+    frozen: bool
+    /// Added to the clock, because no two are the same.
+    ahead: u64
+}
+
+/// A connection: slot `a` of node `from` and slot `b` of node `to`.
+@derive(Copy)
+struct Wire { from: u64, a: u64, to: u64, b: u64, member: Option<u64> }
+
+/// A message that a client was told is stored.
+struct Fact { stream: str, seq: u64, payload: str }
+
+struct World {
+    nodes: Vec<Node>
+    wires: Vec<Wire>
+    /// Pairs of nodes that cannot reach each other, as `low * 16 + high`.
+    cuts: Vec<u64>
+    /// Directions in which bytes seldom arrive, as `from * 16 + to`.
+    slow: Vec<u64>
+    mono: u64
+    gen: u64
+    facts: Vec<Fact>
+    /// What each client waits for: its node, its slot, and the request.
+    asked: Vec<(u64, u64, u32, str, str)>
+    count: u64
+    /// Streams whose creation was confirmed.
+    made: Vec<str>
+    /// Streams that somebody tried to delete: they are gone, or have everything.
+    doubtful: Vec<str>
+    /// How many streams clients have tried to create.
+    names: u64
+    told: u64
+    /// For each node and stream, how much its readers have seen.
+    shown: Map<str, u64>
+}
+
+priv const PATIENCE: u64 = 200
+
+priv fn names_of(n: u64) -> Vec<Member> { [Member { name: "n$i", address: "" } for i in 0..n] }
+
+priv fn now_of(w: World, i: u64) -> Now { Now { wall: NOW + (w.mono + w.nodes[i].ahead) * 1000, mono: w.mono + w.nodes[i].ahead } }
+
+priv fn boot(mut w: World, i: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Damaged } {
+    let n = w.nodes.len()
+    let now = now_of(w, i)
+    let m = Membership { me: "n$i", members: names_of(n), patience_ms: PATIENCE }
+    w.nodes[i].engine = .Some(open_engine(Setup { dir: "/n$i", cluster: .Some(m) }, now.wall, now.mono)?)
+    w.nodes[i].conns = []
+    w.nodes[i].frozen = false
+}
+
+/// Ends a process. What it did not write is gone.
+priv fn kill(mut w: World, i: u64) needs { std.sys.Fs } {
+    let .Some(e) = std.mem.take(mut w.nodes[i].engine) else { return }
+    for t in move e.topics { t.stream.close() }
+    hang_up_all(mut w) { x => x.from == i || x.to == i }
+}
+
+/// Ends the connections that `which` names, on both sides.
+priv fn hang_up_all(mut w: World, which: (Wire) -> bool) {
+    let rest: Vec<Wire> = []
+    for x in move std.mem.take(mut w.wires) {
+        if !which(x) { rest.push(move x); continue }
+        for end in [(x.from, x.a), (x.to, x.b)] {
+            if w.nodes[end.0].engine is .None { continue }
+            if end.1 < w.nodes[end.0].conns.len() { w.nodes[end.0].conns[end.1] = Conn.new(-1, 0) }
+        }
+        if x.member is .Some(m) {
+            if std.mem.take(mut w.nodes[x.from].engine) is .Some(held) { let e = held; e.lose_member(m); w.nodes[x.from].engine = .Some(e) }
+        } else {
+            // A client whose connection ends knows nothing about its request.
+            w.asked.retain { q => q.0 != x.to || q.1 != x.b }
+        }
+    }
+    w.wires = rest
+}
+
+priv fn is_cut(w: World, a: u64, b: u64) -> bool { w.cuts.contains(std.num.min(a, b) * 16 + std.num.max(a, b)) }
+
+priv fn plug(mut w: World, i: u64) -> u64 {
+    w.gen += 1
+    w.nodes[i].conns.push(Conn.new(1, w.gen))
+    w.nodes[i].conns.len() - 1
+}
+
+/// Moves some bytes from one end of a wire to the other. Answers whether it is broken.
+priv fn carry(mut w: World, mut t: std.Tape, from: u64, a: u64, to: u64, b: u64) {
+    let c = w.nodes[from].conns[a]
+    if c.safe <= c.sent { return }
+    let all = c.safe - c.sent
+    let n = if t.pick(4) == 0 { t.pick(all) + 1 } else { all }
+    let bytes = c.out.view_of()[c.sent..c.sent + n].to_vec()
+    w.nodes[to].conns[b].inbox.push_bytes(bytes)
+    w.nodes[from].conns[a].sent += n
+    if w.nodes[from].conns[a].sent == w.nodes[from].conns[a].out.len() {
+        w.nodes[from].conns[a].out.clear()
+        w.nodes[from].conns[a].sent = 0
+        w.nodes[from].conns[a].safe = 0
+    }
+}
+
+/// One round of every server, and 5 milliseconds.
+priv fn tick_all(mut w: World, mut t: std.Tape) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Damaged } {
+    w.mono += 5
+    let n = w.nodes.len()
+    for i in 0..n {
+        let .Some(e) = std.mem.take(mut w.nodes[i].engine) else { continue }
+        for m in if w.nodes[i].frozen { [] } else { e.lonely() } {
+            let j = if m < i { m } else { m + 1 }
+            if w.nodes[j].engine is .None || is_cut(w, i, j) || t.pick(3) == 0 { continue }
+            let a = plug(mut w, i)
+            let b = plug(mut w, j)
+            let now = now_of(w, i)
+            e.greet_member(mut w.nodes[i].conns[a], a, m, "", now)
+            w.wires.push(Wire { from: i, a, to: j, b, member: .Some(m) })
+        }
+        w.nodes[i].engine = .Some(e)
+    }
+    for k in 0..w.wires.len() {
+        let x = w.wires[k]
+        let (from, a, to, b) = (x.from, x.a, x.to, x.b)
+        if x.member is .None { continue }
+        // A cut net delivers nothing and says nothing.
+        if is_cut(w, from, to) || t.pick(8) == 0 { continue }
+        if !w.slow.contains(from * 16 + to) || t.pick(30) == 0 { carry(mut w, mut t, from, a, to, b) }
+        if !w.slow.contains(to * 16 + from) || t.pick(30) == 0 { carry(mut w, mut t, to, b, from, a) }
+    }
+    for i in 0..n {
+        let .Some(e) = std.mem.take(mut w.nodes[i].engine) else { continue }
+        // Sometimes a server is slow.
+        if w.nodes[i].frozen || t.pick(20) == 0 { w.nodes[i].engine = .Some(e); continue }
+        let now = now_of(w, i)
+        e.set_time(now)
+        for s in 0..w.nodes[i].conns.len() { if w.nodes[i].conns[s].fd >= 0 { work(mut w.nodes[i].conns[s], s, mut e, now) } }
+        let _ = e.settle_round(mut w.nodes[i].conns, now)
+        if t.pick(50) == 0 { e.tidy(now, true) }
+        // Readers are never shown anything that is taken back.
+        for x in e.topics {
+            let key = "$i ${x.stream.uid}"
+            let before = w.shown.get(key) ?? 0
+            if x.stream.seen.addr > before { w.shown.insert(key, x.stream.seen.addr) }
+        }
+        let dead = e.must_end()
+        w.nodes[i].engine = .Some(e)
+        if !dead.is_empty() { fail Damaged { what: "n$i: $dead" } }
+    }
+    hear_clients(mut w)
+    for i in 0..n {
+        if w.nodes[i].engine is .None { continue }
+        for s in 0..w.nodes[i].conns.len() {
+            if w.nodes[i].conns[s].broken { hang_up_all(mut w) { x => (x.from == i && x.a == s && x.member is .Some(_)) || (x.to == i && x.b == s) } }
+        }
+    }
+}
+
+/// Sends a request to node `i` over a connection of its own.
+priv fn request_to(mut w: World, i: u64, op: u8, body: [u8], stream: str, payload: str) {
+    if w.nodes[i].engine is .None { return }
+    let b = plug(mut w, i)
+    w.count += 1
+    let corr = w.count.to_u32()
+    let at = bloodstream.begin_frame(mut w.nodes[i].conns[b].inbox, corr, op)
+    w.nodes[i].conns[b].inbox.push_bytes(body)
+    bloodstream.end_frame(mut w.nodes[i].conns[b].inbox, at)
+    w.wires.push(Wire { from: i, a: 1_000_000, to: i, b, member: .None })
+    w.asked.push((i, b, corr, stream.clone(), payload.clone()))
+}
+
+priv fn publish_to(mut w: World, i: u64, stream: str) {
+    let payload = "p${w.count}"
+    let b = std.bytes.Bytes.new()
+    bloodstream.push_short(mut b, stream)
+    b.push_byte(0)
+    b.push_u32_le(1)
+    bloodstream.push_entry(mut b, "x", "", payload)
+    request_to(mut w, i, bloodstream.OP_PUBLISH, b, stream, payload)
+}
+
+priv fn make_on(mut w: World, i: u64, stream: str) {
+    let b = std.bytes.Bytes.new()
+    bloodstream.push_short(mut b, stream)
+    push_stream_config(mut b, bloodstream.StreamConfig { segment_bytes: 65_536 })
+    request_to(mut w, i, bloodstream.OP_STREAM_CREATE, b, stream, "")
+}
+
+priv fn drop_on(mut w: World, i: u64, stream: str) {
+    let b = std.bytes.Bytes.new()
+    bloodstream.push_short(mut b, stream)
+    w.doubtful.push(stream.clone())
+    request_to(mut w, i, bloodstream.OP_STREAM_DELETE, b, stream, "")
+}
+
+/// Reads the answers that have left the servers.
+priv fn hear_clients(mut w: World) {
+    let open: Vec<(u64, u64, u32, str, str)> = []
+    for q in move std.mem.take(mut w.asked) {
+        let c = w.nodes[q.0].conns[q.1]
+        if c.broken || c.fd < 0 { continue }
+        if c.safe == 0 { open.push(move q); continue }
+        let op = c.out.byte(8)
+        if op == bloodstream.OP_PUBLISH | bloodstream.OP_REPLY {
+            w.facts.push(Fact { stream: q.3.clone(), seq: std.bytes.load_u64_le(c.out, 9), payload: q.4.clone() })
+            w.told += 1
+        } else if op == bloodstream.OP_STREAM_CREATE | bloodstream.OP_REPLY { w.made.push(q.3.clone()) }
+        w.nodes[q.0].conns[q.1].fd = -1
+    }
+    w.asked = open
+}
+
+priv fn primary_of(w: World) -> Option<u64> {
+    for i in 0..w.nodes.len() {
+        if w.nodes[i].engine is .Some(e) { if e.source is .None && !w.nodes[i].frozen { return .Some(i) } }
+    }
+    .None
+}
+
+/// Whether all members are up, agree on everything and may vote.
+priv fn is_whole(w: World) -> bool {
+    let ends: Vec<str> = []
+    for n in w.nodes {
+        let .Some(e) = n.engine else { return false }
+        let .Some(c) = e.cluster else { return false }
+        if !c.file.joined { return false }
+        for t in e.topics { if t.stream.seen.addr != t.stream.local_end() { return false } }
+        let all: Vec<str> = ["${t.stream.uid} ${t.stream.local_end()} ${t.stream.seen.addr}" for t in e.topics]
+        all.sort()
+        ends.push("${c.file.term} ${listing(all)}")
+    }
+    for x in ends { if x != ends[0] { return false } }
+    primary_of(w) is .Some(_)
+}
+
+/// Whether everybody but `who` is up and may vote. Only then can `who` lose its disk: a second loss
+/// before the first one is healed can stop a cluster of three for good.
+priv fn others_are_well(w: World, who: u64) -> bool {
+    for i in 0..w.nodes.len() {
+        let .Some(e) = w.nodes[i].engine else { return false }
+        let .Some(c) = e.cluster else { return false }
+        if i != who && (!c.file.joined || c.file.stage != 3) { return false }
+    }
+    true
+}
+
+/// Ends all trouble, waits until the cluster is whole, and compares it with what clients were told.
+priv fn judge(mut w: World, mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Damaged } {
+    w.cuts.clear()
+    w.slow.clear()
+    for i in 0..w.nodes.len() { w.nodes[i].frozen = false; if w.nodes[i].engine is .None { boot(mut w, i)? } }
+    // Once all can talk, somebody leads soon: a few times the patience of the members.
+    let waited: u64 = 0
+    while primary_of(w) is .None { tick_all(mut w, mut t)?; waited += 1; if waited * 5 > PATIENCE * 15 { return "no primary after ${waited * 5} ms" } }
+    let tries: u64 = 0
+    while !is_whole(w) {
+        tick_all(mut w, mut t)?
+        tries += 1
+        if tries > 4000 { return "the cluster does not come together again" }
+    }
+    let logs: Vec<str> = []
+    for i in 0..w.nodes.len() {
+        let .Some(e) = std.mem.take(mut w.nodes[i].engine) else { return "down" }
+        for s in w.made { if topic_named(e, s) is .None && !w.doubtful.contains(s) { w.nodes[i].engine = .Some(e); return "n$i lost stream $s" } }
+        let text = ""
+        for k in 0..e.topics.len() {
+            let name = e.topics[k].stream.name.clone()
+            let uid = e.topics[k].stream.uid.clone()
+            let have = all(mut e.topics[k].stream, 1, ">", 100_000)?
+            if e.topics[k].stream.seen.addr < (w.shown.get("$i $uid") ?? 0) { w.nodes[i].engine = .Some(e); return "n$i showed more of $name than there is" }
+            text = "$text$name:$have"
+            for f in w.facts {
+                if f.stream == name && !have.contains("${f.seq} x ${f.payload}\n") { w.nodes[i].engine = .Some(e); return "n$i lost ${f.seq} ${f.payload} of $name" }
+            }
+        }
+        for f in w.facts { if topic_named(e, f.stream) is .None && !w.doubtful.contains(f.stream) { w.nodes[i].engine = .Some(e); return "n$i lost stream ${f.stream}" } }
+        logs.push("${text.len()}")
+        w.nodes[i].engine = .Some(e)
+    }
+    for x in logs { if x != logs[0] { return "the logs differ" } }
+    ""
+}
+
+priv fn new_world(n: u64) -> World {
+    World {
+        nodes: [Node { engine: .None, conns: [], frozen: false, ahead: i * 7919 } for i in 0..n], wires: [], cuts: [], slow: [], mono: 1000, gen: 0, facts: [], asked: [],
+        count: 0, made: [], doubtful: [], names: 0, told: 0, shown: Map.new(),
+    }
+}
+
+/// Up to `most` rounds with clients at work, and servers that are started again if `mend` allows it.
+priv fn clients_work(mut w: World, mut t: std.Tape, most: u64, mend: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Damaged } {
+    let n = w.nodes.len()
+    for _step in 0..t.pick(most) + 1 {
+        let some = std.num.max(w.names, 1)
+        if t.pick(3) == 0 { let at = t.pick(n); publish_to(mut w, at, "s${t.pick(some)}") }
+        if primary_of(w) is .Some(p) {
+            if t.pick(3) == 0 { publish_to(mut w, p, "s${t.pick(some)}") }
+            if t.pick(40) == 0 && w.names < 6 { let name = "s${w.names}"; make_on(mut w, p, name); w.names += 1 }
+            if t.pick(150) == 0 && w.names > 1 { drop_on(mut w, p, "s${t.pick(w.names)}") }
+        }
+        if mend && t.pick(25) == 0 { let i = t.pick(n); if w.nodes[i].engine is .None { boot(mut w, i)? } }
+        tick_all(mut w, mut t)?
+    }
+}
+
+/// Runs until there is a primary, but not for ever.
+priv fn until_led(mut w: World, mut t: std.Tape) -> Option<u64> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Damaged } {
+    for _step in 0u64..400 {
+        if primary_of(w) is .Some(p) { return .Some(p) }
+        tick_all(mut w, mut t)?
+    }
+    .None
+}
+
+priv fn cut_off(mut w: World, i: u64) {
+    for j in 0..w.nodes.len() { if j != i { w.cuts.push(std.num.min(i, j) * 16 + std.num.max(i, j)) } }
+}
+
+priv fn wipe(mut w: World, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    kill(mut w, i)
+    std.sys.Fs.remove_tree("/n$i")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+}
+
+/// Kills a server and turns a bit in one of its logs, in the middle of what it has.
+priv fn damage(mut w: World, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    kill(mut w, i)
+    for d in std.sys.Fs.list("/n$i/streams")? {
+        // Damage comes to what was written long ago, and then the note about it is on the disk.
+        let note = "/n$i/streams/${d.name}/$FLUSHED"
+        if std.sys.Fs.exists(note)? { std.sys.Fs.write_durable(note, std.sys.Fs.read(note)?, .Stable)? }
+        let path = "/n$i/streams/${d.name}/00000000000000000000.seg"
+        let b = std.sys.Fs.read(path)?
+        // The last batch can look like one that the power cut off. That is a limit of this log, and of most.
+        if b.len() < 300 { continue }
+        b[80] ^= 1
+        std.sys.Fs.write_durable(path, b, .Stable)?
+        return
+    }
+}
+
+/// The life of one cluster. Answers what went wrong, or "".
+priv fn cluster_life(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sim.Disk } fails { std.sys.IoError, Damaged } {
+    let n = if t.pick(4) == 0 { 5u64 } else { 3u64 }
+    let w = new_world(n)
+    for i in 0..n { boot(mut w, i)? }
+    let tries: u64 = 0
+    while primary_of(w) is .None && tries < 2000 { tick_all(mut w, mut t)?; tries += 1 }
+    if primary_of(w) is .None { return "no primary in the beginning" }
+    for _round in 0u64..40 {
+        // Trouble.
+        let who = t.pick(n)
+        match t.pick(22) {
+            0 | 1 => kill(mut w, who),
+            2 => if primary_of(w) is .Some(p) { kill(mut w, p) },
+            3 => cut_off(mut w, who),
+            4 => { let other = (who + 1 + t.pick(n - 1)) % n; w.cuts.push(std.num.min(who, other) * 16 + std.num.max(who, other)) },
+            5 => w.cuts.clear(),
+            6 => {
+                // The power goes, for all of them.
+                for i in 0..n { kill(mut w, i) }
+                let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1_000_000) })?
+            },
+            7 => if others_are_well(w, who) { wipe(mut w, who)? },
+            8 => if primary_of(w) is .Some(p) {
+                if std.mem.take(mut w.nodes[p].engine) is .Some(held) { let e = held; let _ = e.leave(); w.nodes[p].engine = .Some(e) }
+            },
+            // Only one direction to the others is left, and it is slow.
+            9 => for j in 0..n { if j != who { w.slow.push(who * 16 + j) } },
+            10 => w.slow.clear(),
+            // The primary is alone for a while, and its clients do not know.
+            11 => if primary_of(w) is .Some(p) { w.cuts.clear(); cut_off(mut w, p) },
+            12 | 13 => if primary_of(w) is .Some(p) {
+                // One member lags, another one loses its disk and comes back, and then the primary dies.
+                // Those two must not decide anything: they do not know what was confirmed.
+                let lost = (p + 1 + t.pick(n - 1)) % n
+                if lost != who && who != p && others_are_well(w, lost) {
+                    cut_off(mut w, who)
+                    clients_work(mut w, mut t, 40, false)?
+                    wipe(mut w, lost)?
+                    boot(mut w, lost)?
+                    clients_work(mut w, mut t, 30, false)?
+                    kill(mut w, p)
+                    w.cuts.clear()
+                    clients_work(mut w, mut t, 200, false)?
+                }
+            },
+            14 => { w.nodes[who].frozen = true },
+            15 => for i in 0..n { w.nodes[i].frozen = false },
+            16 | 17 => if others_are_well(w, who) { if primary_of(w) is .Some(p) { if who != p {
+                // The primary is paused and another one is elected. A member that voted for the new one
+                // loses its disk, and then the old one wakes up, finds it, and has clients waiting.
+                w.cuts.clear()
+                w.nodes[p].frozen = true
+                let next = until_led(mut w, mut t)? ?? break
+                clients_work(mut w, mut t, 10, false)?
+                let lost = if next == who { if (who + 1) % n == p { (who + 2) % n } else { (who + 1) % n } } else { who }
+                if others_are_well(w, lost) {
+                    wipe(mut w, lost)?
+                    boot(mut w, lost)?
+                    for j in 0..n { if j != p && j != lost { w.cuts.push(std.num.min(lost, j) * 16 + std.num.max(lost, j)); w.cuts.push(std.num.min(p, j) * 16 + std.num.max(p, j)) } }
+                    for s in 0..w.names { publish_to(mut w, p, "s$s") }
+                    w.nodes[p].frozen = false
+                    clients_work(mut w, mut t, 60, false)?
+                }
+            } } },
+            20 | 21 => if primary_of(w) is .Some(p) {
+                // A stream is used as soon as it is there, and the primary dies before all know of it.
+                let name = "s${w.names}"
+                w.names += 1
+                make_on(mut w, p, name)
+                for _step in 0..t.pick(8) + 1 {
+                    tick_all(mut w, mut t)?
+                    publish_to(mut w, p, name)
+                }
+                kill(mut w, p)
+            },
+            18 => if others_are_well(w, who) { damage(mut w, who)? },
+            _ => {
+                // Every new primary dies soon after its election.
+                let last: Option<u64> = .None
+                for _again in 0u64..5 {
+                    let p = until_led(mut w, mut t)? ?? break
+                    clients_work(mut w, mut t, 8, false)?
+                    kill(mut w, p)
+                    if last is .Some(l) { if w.nodes[l].engine is .None { boot(mut w, l)? } }
+                    last = .Some(p)
+                }
+            },
+        }
+        // Often the next trouble comes before the last one is over.
+        let most: u64 = if t.pick(3) == 0 { 160 } else { 25 }
+        clients_work(mut w, mut t, most, true)?
+    }
+    let verdict = judge(mut w, mut t)?
+    for i in 0..n { kill(mut w, i) }
+    verdict
+}
+
+test "a cluster never loses what it confirmed: crashes, power cuts, cut nets, pauses, lost and damaged disks" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let verdict = cluster_life(mut t) catch {
+            Damaged { what } => what,
+            std.sys.IoError { path, kind } => "$path: ${kind.message()}",
+        }
+        assert verdict == ""
+    }
+}
+
+test "a copy of a stream confirms nothing before the roster lists the stream" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let e = open_engine(Setup { dir: "/d" }, NOW)?
+        add_topic(mut e, create_shared("/d/streams/a", "a", bloodstream.StreamConfig {}, .Always, Now { wall: NOW, mono: 0 })?)
+        e.topics[0].stream.gate(true)
+        let before = e.topics[0].stream.seen.addr
+        let _ = push_message(mut e.topics[0].stream, "x", "", "y", false)
+        e.topics[0].stream.commit()?
+        let end = e.topics[0].stream.local_end()
+        // Its entry ends at 100 in the roster. Everybody has the stream, and not everybody has the entry.
+        e.topics[0].listed = 100
+        e.topics[0].acks = [Ack { id: "n1", addr: end, heard: 0, counts: true }]
+        confirm_topic(mut e.topics[0], 1, 99)
+        assert e.topics[0].stream.seen.addr == before
+        confirm_topic(mut e.topics[0], 1, 100)
+        assert e.topics[0].stream.seen.addr == end
+        let _ = e.close()
+    }
+}

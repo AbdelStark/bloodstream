@@ -47,7 +47,7 @@ priv fn open_copy() -> Vec<Stream> needs { std.sys.Fs, std.sys.Random } fails { 
 priv fn catch_up(mut s: Stream, mut c: Vec<Stream>, mut t: std.Tape, mut got: u64) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
     loop {
         let b = std.bytes.Bytes.new()
-        let p = s.ship(got, t.pick(900) + 1, mut b)?
+        let p = s.ship(got, t.pick(900) + 1, s.shippable(), mut b)?
         if b.len() == 0 { return }
         if c.is_empty() { c.push(create_copy("/d/c", "s", s.config, "u", p, b, NOW)?) } else { c[0].take(p, b, NOW)? }
         got = p.addr + b.len()
@@ -122,13 +122,13 @@ test "a copy takes no piece that is damaged, cut or out of place" {
         let _ = put(mut s, [Out { subject: "a", payload: "one" }])?
         s.commit()?
         let b = std.bytes.Bytes.new()
-        let p = s.ship(0, 9999, mut b)?
+        let p = s.ship(0, 9999, s.shippable(), mut b)?
         let c = create_copy("/d/c", "s", s.config, "u", p, b, NOW)?
         let end = c.local_end()
         let _ = put(mut s, [Out { subject: "a", payload: "two" }, Out { subject: "b", payload: "three" }])?
         s.commit()?
         b.clear()
-        p = s.ship(end, 9999, mut b)?
+        p = s.ship(end, 9999, s.shippable(), mut b)?
         let good = b.view_of().to_vec()
         for i in 0..good.len() {
             let bent = good.clone()

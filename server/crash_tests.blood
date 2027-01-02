@@ -91,6 +91,7 @@ test "a cut that leaves holes in the last batch drops that batch" {
         let _ = put(mut s, [Out { subject: "a", payload: "kept" }])?
         s.commit()?
         let from = s.bytes()
+        let note = std.sys.Fs.read("/d/s/$FLUSHED")?
         let _ = put(mut s, [Out { subject: "b", payload: "0123456789" }, Out { subject: "b", payload: "0123456789" }])?
         s.commit()?
         let size = s.bytes()
@@ -101,6 +102,8 @@ test "a cut that leaves holes in the last batch drops that batch" {
             let b = whole.clone()
             b[hole] = b[hole] ^ 255
             std.sys.Fs.write(path, b)?
+            // The flush of this batch never ended.
+            std.sys.Fs.write("/d/s/$FLUSHED", note)?
             let r = open_stream("/d/s", "s", .Always, NOW)?
             assert all(mut r, 1, ">", 1000)? == "1 a kept\n"
             assert r.bytes() == from

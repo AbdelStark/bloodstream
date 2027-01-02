@@ -95,7 +95,7 @@ priv fn agent_tools(remote: Remote) needs { std.sys.Net, std.sys.Dns, std.sys.En
     let c = dial(remote)?
     try {
         let catalog = mcp.Catalog.new(tools: tools()?)?
-        let session = mcp.Session.new(mcp.Session.Config { instructions: .Some(GUIDE), ..mcp.Session.Config.new("bloodstream", "0.1.0") }, move catalog)?
+        let session = mcp.Session.new(mcp.Session.Config { instructions: .Some(GUIDE), ..mcp.Session.Config.new("bloodstream", "0.2.0") }, move catalog)?
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             let .CallTool(call) = move event else { continue }

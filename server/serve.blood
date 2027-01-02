@@ -23,6 +23,8 @@ pub struct Options {
     pub follow_token: str = ""
     /// Followers that must have a commit before anybody hears of it.
     pub replicas: u64 = 0
+    /// The cluster that this server is a member of. Its token for the others is `follow_token`.
+    pub cluster: Option<Membership> = .None
     /// End once the copy holds what the primary had at the start. Nobody can connect.
     pub once: bool = false
     pub max_connections: u64 = 4096
@@ -70,12 +72,30 @@ priv struct Loop {
     dial_at: u64
     /// The last failure to connect, to say it once.
     trouble: str
+    /// The other members of the cluster, in the order of `Engine.lonely`.
+    peers: Vec<Peer>
+}
+
+/// How to reach a member of the cluster.
+priv struct Peer {
+    address: str
+    /// What the name meant when it was last looked up, and whether to look again. If the lookup
+    /// fails, the old meaning is still the best guess.
+    known: Option<std.sys.SocketAddr>
+    stale: bool
+    /// A lookup is on its way.
+    asked: bool
+    /// The connection that is being set up.
+    slot: Option<u64>
+    dial_at: u64
+    /// Failures in a row.
+    failures: u64
 }
 
 /// Runs a server until it gets `SIGINT` or `SIGTERM`. Everything that was answered is on the disk
 /// when this returns.
 pub fn serve(o: Options)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { Stopped }
 {
     std.sys.Fs.make_dir_all(o.dir) catch { e => fail stopped(e) }
@@ -97,13 +117,14 @@ priv fn clock() -> Now needs { std.sys.Clock } {
 }
 
 priv fn serve_locked(o: Options)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { Stopped }
 {
     let grants = grants_of(o) catch { Damaged { what } => fail Stopped { why: what } }
     if !o.once && grants.is_empty() && !is_local(o.address) { log(.Warn, "listening on ${o.address.text()} without a token: everybody who can reach it can read and delete") }
-    let setup = Setup { dir: o.dir.clone(), sync: o.sync, grants, replicas: o.replicas, limits: o.limits, follow: !o.follow.is_empty() }
-    let e = open_engine(move setup, clock().wall) catch {
+    let setup = Setup { dir: o.dir.clone(), sync: o.sync, grants, replicas: o.replicas, limits: o.limits, follow: !o.follow.is_empty(), cluster: same_membership(o.cluster) }
+    let start = clock()
+    let e = open_engine(move setup, start.wall, start.mono) catch {
         Damaged { what } => fail Stopped { why: what },
         std.sys.IoError { path, kind } => fail stopped(std.sys.IoError { path, kind }),
     }
@@ -116,8 +137,9 @@ priv fn serve_locked(o: Options)
     let l = Loop {
         poll: std.sys.Poll.open() catch { err => fail stopped(err) }, conns: [], free: [], next_gen: 1,
         open: 0, max_connections: o.max_connections, rejected: 0, rounds: Histogram.new(),
-        upstream: .None, dialing: false, heard_at: 0, dial_at: 0, trouble: "",
+        upstream: .None, dialing: false, heard_at: 0, dial_at: 0, trouble: "", peers: peers_of(o.cluster),
     }
+    let dead = ""
     let ended = try {
         if !o.once { std.sys.Poll.register(mut l.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))? }
         if web >= 0 { std.sys.Poll.register(mut l.poll, web, std.sys.Token { raw: WEB }, std.sys.Interest.of(.Readable))? }
@@ -125,13 +147,27 @@ priv fn serve_locked(o: Options)
             std.sys.Poll.register(mut l.poll, fd.raw_fd(), std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
         }
         if web >= 0 { if o.metrics is .Some(a) { log(.Info, "metrics on ${listening_on(a, web)}") } }
-        let what = if e.is_follower() { "follower of ${o.follow}" } else { "primary" }
-        if !o.once { log(.Info, "$VERSION on ${listening_on(o.address, listener)}, $what, data in ${o.dir}, ${e.topics.len()} streams") }
-        run(mut l, mut e, o, listener, web, signals)?
+        let what = if e.is_clustered() { "member of a cluster" } else if e.is_follower() { "follower of ${o.follow}" } else { "primary" }
+        if !o.once { log(.Info, "$VERSION on ${listening_on(o.address, listener)}, $what, data in ${o.dir}, ${e.stream_count()} streams") }
+        let names = Names { asks: std.sync.Channel.new(16), found: std.sync.Channel.new(16) }
+        let done = scope {
+            // Without a cluster this ends at once.
+            if !e.is_clustered() { names.asks.close() }
+            let helper = fork { look_up(names) }
+            let done = try run(mut l, mut e, o, names, listener, web, signals)
+            names.asks.close()
+            (move helper).join_ok()
+            done
+        }
+        let Names { asks, found } = move names
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move found)
+        done?
     }
     for c in l.conns { if c.fd >= 0 { close_socket(c.fd) } }
     std.sys.Poll.close(mut l.poll) catch { std.sys.IoError { .. } => {} }
-    let why = if !o.once || e.is_caught_up() { "" } else if !l.trouble.is_empty() { l.trouble.clone() } else if !e.copy_trouble().is_empty() { e.copy_trouble() } else { "the copy is not complete" }
+    dead = e.must_end()
+    let why = if !dead.is_empty() { dead.clone() } else if !o.once || e.is_caught_up() { "" } else if !l.trouble.is_empty() { l.trouble.clone() } else if !e.copy_trouble().is_empty() { e.copy_trouble() } else { "the copy is not complete" }
     let clean = e.close()
     if !why.is_empty() { fail Stopped { why } }
     if ended is .Err(err) { fail stopped(err) }
@@ -179,7 +215,7 @@ priv fn is_local(a: std.sys.SocketAddr) -> bool {
     t.starts_with("127.") || t.starts_with("[::1]")
 }
 
-priv fn run(mut l: Loop, mut e: Engine, o: Options, listener: i32, web: i32, signals: std.sys.SignalWatcher)
+priv fn run(mut l: Loop, mut e: Engine, o: Options, names: Names, listener: i32, web: i32, signals: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError }
 {
@@ -188,8 +224,10 @@ priv fn run(mut l: Loop, mut e: Engine, o: Options, listener: i32, web: i32, sig
     let wake = now.mono
     let tidy_at = now.mono
     let flush_at = now.mono
+    let leaving: Option<u64> = .None
     loop {
-        if e.is_follower() && l.upstream is .None && now.mono >= l.dial_at {
+        if e.is_clustered() { if dial_members(mut l, mut e, o, names, now) { wake = std.num.min(wake, now.mono + 5) } }
+        else if e.is_follower() && l.upstream is .None && now.mono >= l.dial_at {
             dial_primary(mut l, mut e, o, now)
             if l.upstream is .Some(_) && !l.dialing { wake = now.mono }
         }
@@ -207,13 +245,18 @@ priv fn run(mut l: Loop, mut e: Engine, o: Options, listener: i32, web: i32, sig
                 match std.sys.Signals.try_recv(signals)? {
                     .None => {},
                     .Some(.Hup) => reload(mut l, mut e, o),
-                    .Some(_) => return,
+                    // A primary of a cluster hands over first, so that nobody has to miss it.
+                    .Some(_) => if leaving is .Some(_) || !e.leave() { return } else { leaving = .Some(now.mono); wake = now.mono },
                 }
             } else {
                 let i = ev.token.raw
                 if i >= l.conns.len() || l.conns[i].fd < 0 { continue }
                 if ev.writable { l.conns[i].blocked = false }
-                if l.conns[i].upstream && l.dialing {
+                if is_dialing(l, i) {
+                    if ev.writable || ev.hangup || ev.error { finish_member(mut l, mut e, i, o, now) }
+                    continue
+                }
+                if l.conns[i].upstream && l.conns[i].member is .None && l.dialing {
                     if ev.writable || ev.hangup || ev.error { finish_dial(mut l, mut e, i, o, now) }
                     continue
                 }
@@ -228,9 +271,14 @@ priv fn run(mut l: Loop, mut e: Engine, o: Options, listener: i32, web: i32, sig
             if l.conns[i].fd < 0 { continue }
             // Before sending: after a failed commit, `out` holds answers that are not true.
             if !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].safe > l.conns[i].sent { send(mut l, i) }
-            if l.conns[i].broken { hang_up(mut l, i, now) }
+            if l.conns[i].broken {
+                if l.conns[i].member is .Some(m) { if !is_dialing(l, i) { e.lose_member(m) } }
+                hang_up(mut l, i, now)
+            }
             else if (l.conns[i].held && l.conns[i].out.len() < OUT_MOST) || (l.conns[i].choked && l.conns[i].out.len() == 0) { wake = now.mono }
         }
+        if !e.must_end().is_empty() { return }
+        if leaving is .Some(since) { if e.has_left() || now.mono > since + 3000 { return } }
         if o.once && (e.is_caught_up() || !e.stuck().is_empty() || !e.copy_trouble().is_empty() || !l.trouble.is_empty()) { return }
         if events.len() > 0 { l.rounds.add((std.sys.Clock.now() - began) / 1000) }
         now = clock()
@@ -255,6 +303,7 @@ priv fn reload(mut l: Loop, mut e: Engine, o: Options) needs { std.sys.Fs, std.s
 priv fn lose_patience(mut l: Loop, e: Engine, now: Now) needs { std.sys.Net, std.sys.Poll } {
     for i in 0..l.conns.len() {
         if l.conns[i].fd < 0 { continue }
+        if l.conns[i].member is .Some(_) { continue }
         if l.conns[i].upstream {
             // After a promotion there is nothing to copy any more.
             if now.mono > l.heard_at + SILENCE_MS || !e.is_follower() { hang_up(mut l, i, now) }
@@ -311,6 +360,106 @@ priv fn complain(mut l: Loop, what: str) needs { std.sys.Stdio } {
     l.trouble = what.clone()
 }
 
+// ---- Connections to the members of a cluster
+
+priv fn same_membership(o: Option<Membership>) -> Option<Membership> {
+    let .Some(m) = o else { return .None }
+    .Some(Membership { me: m.me.clone(), members: [Member { name: x.name.clone(), address: x.address.clone() } for x in m.members], patience_ms: m.patience_ms })
+}
+
+priv fn peers_of(o: Option<Membership>) -> Vec<Peer> {
+    let .Some(m) = o else { return [] }
+    [Peer { address: x.address.clone(), known: .None, stale: true, asked: false, slot: .None, dial_at: 0, failures: 0 } for x in m.members if x.name != m.me]
+}
+
+priv fn is_dialing(l: Loop, i: u64) -> bool {
+    let .Some(m) = l.conns[i].member else { return false }
+    l.peers[m].slot == .Some(i)
+}
+
+/// Names to look up, and what they mean, each with the number of its member. Looking up can take
+/// seconds if the name server is gone, and a primary that stands still that long is replaced. So
+/// another thread does it.
+priv struct Names {
+    asks: std.sync.Channel<(u64, str)>
+    found: std.sync.Channel<(u64, Option<std.sys.SocketAddr>)>
+}
+
+priv fn look_up(names: Names) needs { std.sys.Dns } {
+    loop {
+        let (m, name) = names.asks.recv() catch { std.sync.ChannelClosed {} => return }
+        let a: Option<std.sys.SocketAddr> = try bloodstream.resolve(name)
+        if names.found.send((m, a)) is .Err(_) { return }
+    }
+}
+
+/// Starts connections to members that there is none to, and gives up those that take too long.
+/// Answers whether it waits for a name.
+priv fn dial_members(mut l: Loop, mut e: Engine, o: Options, names: Names, now: Now) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while names.found.try_recv() is .Ok(x) {
+        l.peers[x.0].asked = false
+        l.peers[x.0].stale = false
+        if x.1 is .Some(a) { l.peers[x.0].known = .Some(a) }
+    }
+    let waits = false
+    for m in e.lonely() {
+        if l.peers[m].slot is .Some(i) {
+            if now.mono > l.conns[i].since + DIAL_MS { no_member(mut l, m, now); hang_up(mut l, i, now) }
+            continue
+        }
+        if now.mono < l.peers[m].dial_at { continue }
+        if l.peers[m].stale {
+            if !l.peers[m].asked { l.peers[m].asked = names.asks.try_send((m, l.peers[m].address.clone())) is .Ok(_) }
+            waits = true
+            continue
+        }
+        l.peers[m].dial_at = now.mono + REDIAL_MS / 4
+        let .Some(a) = l.peers[m].known else { no_member(mut l, m, now); continue }
+        let started = std.sys.Net.connect_start(a) catch { _ => { no_member(mut l, m, now); continue } }
+        let (raw, ready): (i32, bool) = match move started {
+            .Connected { fd } => (std.os.into_raw(move fd), true),
+            .InProgress { fd } => (std.os.into_raw(move fd), false),
+        }
+        let c = Conn.new(raw, l.next_gen)
+        c.upstream = true
+        c.member = .Some(m)
+        c.since = now.mono
+        let interest = if ready { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+        let .Some(i) = add_conn(mut l, move c, interest) else { continue }
+        if ready { e.greet_member(mut l.conns[i], i, m, o.follow_token, now); l.peers[m].failures = 0 }
+        else { l.peers[m].slot = .Some(i) }
+    }
+    waits
+}
+
+/// Time for a connection to a member to come about, in milliseconds.
+priv const DIAL_MS: u64 = 2000
+
+/// Notes a failure. Its name may mean another address by now, as it does in Kubernetes.
+priv fn no_member(mut l: Loop, m: u64, now: Now) {
+    l.peers[m].slot = .None
+    l.peers[m].failures = std.num.min(l.peers[m].failures + 1, 4)
+    l.peers[m].stale = true
+    l.peers[m].dial_at = now.mono + REDIAL_MS / 4 * l.peers[m].failures
+}
+
+priv fn finish_member(mut l: Loop, mut e: Engine, i: u64, o: Options, now: Now) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(m) = l.conns[i].member else { return }
+    let raw = l.conns[i].fd
+    let fd = std.os.from_raw(raw)
+    let done: Option<()> = try std.sys.Net.connect_finish(fd)
+    let _ = std.os.into_raw(move fd)
+    let watched: Option<()> = if done is .Some(_) { try std.sys.Poll.modify(mut l.poll, raw, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable)) } else { .None }
+    if watched is .None {
+        no_member(mut l, m, now)
+        hang_up(mut l, i, now)
+        return
+    }
+    l.peers[m].slot = .None
+    l.peers[m].failures = 0
+    e.greet_member(mut l.conns[i], i, m, o.follow_token, now)
+}
+
 // ---- Clients
 
 priv fn add_conn(mut l: Loop, move c: Conn, interest: std.sys.Interest) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
@@ -359,12 +508,12 @@ priv fn serve_one(mut l: Loop, i: u64, mut e: Engine, now: Now) needs { std.sys.
         } else if l.conns[i].inbox.len() > 8192 { l.conns[i].broken = true }
         return
     }
-    if l.conns[i].upstream { l.heard_at = now.mono }
+    if l.conns[i].upstream && l.conns[i].member is .None { l.heard_at = now.mono }
     work(mut l.conns[i], i, mut e, now)
 }
 
 priv fn hang_up(mut l: Loop, i: u64, now: Now) needs { std.sys.Net, std.sys.Poll } {
-    if l.conns[i].upstream {
+    if l.conns[i].upstream && l.conns[i].member is .None {
         l.upstream = .None
         l.dialing = false
         l.dial_at = now.mono + REDIAL_MS / 4
@@ -409,7 +558,9 @@ priv fn work(mut c: Conn, slot: u64, mut e: Engine, now: Now) needs { std.sys.Fs
         match bloodstream.frame_len(inbox, at, most) {
             .Some(0) => break,
             .Some(n) => {
-                if c.upstream {
+                if c.member is .Some(m) {
+                    if !e.hear_member(m, inbox.view_of()[at..at + n], now) { c.broken = true; break }
+                } else if c.upstream {
                     if !e.hear(mut c, inbox.view_of()[at..at + n], now) { c.broken = true; break }
                 } else { e.handle(mut c, slot, inbox.view_of()[at..at + n], now) }
                 at += n

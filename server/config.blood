@@ -11,9 +11,16 @@ priv struct ConfigFile {
     uid: str = ""
 }
 
+priv fn config_file(c: bloodstream.StreamConfig, uid: str) -> ConfigFile {
+    ConfigFile { format: 1, retain_bytes: c.retain_bytes, retain_ms: c.retain_ms, segment_bytes: c.segment_bytes, dedupe_ms: c.dedupe_ms, uid: uid.clone() }
+}
+
+priv fn limits_of(f: ConfigFile) -> bloodstream.StreamConfig {
+    bloodstream.StreamConfig { retain_bytes: f.retain_bytes, retain_ms: f.retain_ms, segment_bytes: f.segment_bytes, dedupe_ms: f.dedupe_ms }
+}
+
 priv fn write_config(dir: str, c: bloodstream.StreamConfig, uid: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let f = ConfigFile { format: 1, retain_bytes: c.retain_bytes, retain_ms: c.retain_ms, segment_bytes: c.segment_bytes, dedupe_ms: c.dedupe_ms, uid: uid.clone() }
-    let text = std.json.encode(f)
+    let text = std.json.encode(config_file(c, uid))
     std.sys.Fs.write_durable("$dir/stream.json", std.bytes.of_str("$text\n"), .Stable)?
 }
 
@@ -25,7 +32,7 @@ priv fn read_config(dir: str) -> (bloodstream.StreamConfig, str) needs { std.sys
     }
     let f: ConfigFile = std.json.decode(text) catch { _ => fail Damaged { what: "$path: not a stream configuration" } }
     if f.format != 1 { fail Damaged { what: "$path: format ${f.format} is not supported" } }
-    let c = bloodstream.StreamConfig { retain_bytes: f.retain_bytes, retain_ms: f.retain_ms, segment_bytes: f.segment_bytes, dedupe_ms: f.dedupe_ms }
+    let c = limits_of(f)
     if !has_sane_times(c) { fail Damaged { what: "$path: limits out of range" } }
     (c, f.uid)
 }

@@ -1,7 +1,7 @@
 /// The client library: one blocking connection.
 Package {
     name: "bloodstream_client"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Net]
     deps: [Dep { name: "bloodstream", source: .Path { path: "../core" } }]
 }

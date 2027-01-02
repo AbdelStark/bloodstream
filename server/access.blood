@@ -22,7 +22,7 @@ pub fn Role.allows(r: Role, op: u8) -> bool {
     match op {
         4 | 6 | 7 => true,
         5 | 8 | 9 | 10 | 11 | 12 => r == .Write || r == .Admin,
-        13 | 14 => r == .Replica || r == .Admin,
+        13 | 14 | 16 | 17 | 18 => r == .Replica || r == .Admin,
         2 | 3 | 15 => r == .Admin,
         _ => false,
     }

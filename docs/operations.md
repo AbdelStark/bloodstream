@@ -12,7 +12,7 @@ gh attestation verify bloodstream-*.tar.gz --repo AbdelStark/bloodstream
 [deploy/bloodstream.service](../deploy/bloodstream.service) is a systemd unit with its installation steps in the first lines. The container image takes its data directory from a volume:
 
 ```sh
-docker run -d -p 127.0.0.1:7433:7433 -v bloodstream:/data ghcr.io/abdelstark/bloodstream:0.1.0
+docker run -d -p 127.0.0.1:7433:7433 -v bloodstream:/data ghcr.io/abdelstark/bloodstream:0.2.0
 ```
 
 To build it yourself you need Blood 0.0.27 and a C compiler: `blood pkg fetch && blood build --release bloodstream.cli.main -o bloodstream`.
@@ -49,7 +49,40 @@ Clients pass their token in the environment variable `BLOODSTREAM_TOKEN` or with
 
 bloodstream speaks plain TCP. The TLS package that comes with Blood calls itself unaudited, so this is left to a program with a longer history. [deploy/haproxy.cfg](../deploy/haproxy.cfg) has both sides, and the tests run it. The Python and TypeScript clients speak TLS themselves. For followers and the command line tool use the second half of that file, or a private network such as WireGuard.
 
-## Replication
+## Cluster
+
+Three servers choose the primary among themselves. If it dies, another one takes over, in 1 to 2 seconds with the default settings, and nothing that was confirmed is lost. This is the recommended way to run bloodstream when it matters.
+
+```sh
+# The same list on every server, and its own name.
+BLOODSTREAM_FOLLOW_TOKEN=bs_… \
+bloodstream serve --dir /var/lib/bloodstream --listen 10.0.0.1:7433 --tokens tokens.json --metrics 127.0.0.1:7434 \
+    --cluster a=10.0.0.1:7433,b=10.0.0.2:7433,c=10.0.0.3:7433 --node a
+```
+
+The token is for the other members and needs the role `replica`. A cluster begins once all members have been there together. Names of hosts are fine. They are looked up again after a failed connection.
+
+A message is confirmed once a majority has it on the disk: 2 of 3, or 3 of 5. So three members go on without one of them, and five without two. Without a majority nothing is published, and followers go on answering readers. Put the members on machines that do not fail together.
+
+Clients take all addresses and find the primary: `-s 10.0.0.1:7433,10.0.0.2:7433,10.0.0.3:7433`. When it changes they get the error `follower` or lose the connection, and connect again. They should publish with message ids, so that they can repeat a request whose answer they did not get.
+
+`bloodstream info` shows the primary, the term and the members. `/readyz` of a member is 200 once it has caught up after its start.
+
+| To do this | |
+|---|---|
+| **Restart or upgrade** | One server after the other, and the next one only when `/readyz` of the last one is 200. `SIGTERM` hands over first, so publishers wait for some milliseconds and not for an election. |
+| **Replace a disk or a server** | Start it with an empty directory, the same name and the same address. It copies everything and then votes again. One at a time: wait for `/readyz`. |
+| **Make a cluster from one server** | Stop it, start it as a member with its data, and the others with empty directories. If two members have data, they refuse to begin. |
+| **Take the data out of a cluster** | If a majority is lost for good: stop what is left, take the member with the largest `last_seq`, delete `cluster.json` and the directory `streams/$cluster`, and start it without `--cluster`. What only the lost members had is gone. Found a new cluster from it. |
+| **Wait longer before an election** | `--election-ms`, 1000 by default, the same on all. Raise it if elections happen while all servers run, for example over slow networks. |
+
+The members of a cluster cannot be changed while it runs. To get from three to five, found a new cluster from a backup.
+
+A member whose disk fails ends its process and says why. Let systemd or Kubernetes start it again: it reads back what the disk really has. If a log is damaged, the member copies that stream from the primary.
+
+## Replication without a cluster
+
+Two servers are enough for this, and a person decides about the failover.
 
 A follower copies every stream from a primary and answers readers. It takes no writes.
 
@@ -73,7 +106,7 @@ A follower with nothing in its directory copies everything first. If it was away
 
 ### Failover
 
-**bloodstream does not decide by itself that a primary is dead.** One server that cannot reach another cannot tell whether it is down or only unreachable, and two primaries would be worse than none. A person, or an orchestrator that can make sure, does this:
+**Without a cluster bloodstream does not decide by itself that a primary is dead.** One server that cannot reach another cannot tell whether it is down or only unreachable, and two primaries would be worse than none. A person, or an orchestrator that can make sure, does this:
 
 1. Stop the old primary, or cut it off. Stop the other followers too if there are more than one. An old primary with `--replicas 1` or more that has no follower left confirms nothing any more. One that still has a follower goes on, and then there are two primaries.
 2. Choose the follower that has the most: compare `last_seq` in `bloodstream info`. With `--replicas n` and more than `n` followers this matters.
@@ -95,7 +128,7 @@ A stream that is deleted on the primary is deleted on the followers, but its fil
 bloodstream backup /backup/bloodstream -s 127.0.0.1:7433
 ```
 
-This copies all streams of a running server and checks the copy. Run it again into the same directory, and it brings only what is new. A `replica` token is enough. To restore, copy the directory and start a server on it: `bloodstream serve --dir /restored`.
+This copies all streams of a running server and checks the copy. Run it again into the same directory, and it brings only what is new. A `replica` token is enough. For a cluster give all addresses, and it takes the primary. To restore, copy the directory and start a server on it: `bloodstream serve --dir /restored`.
 
 A snapshot of the whole file system, taken at one moment, works as well.
 
@@ -104,7 +137,7 @@ A snapshot of the whole file system, taken at one moment, works as well.
 `--metrics 127.0.0.1:7434` answers plain HTTP without a token, so do not open it to strangers.
 
 - `/healthz`: 200 while the server runs. Restart it if this fails.
-- `/readyz`: 503 with a reason if a stream is shut, followers are missing for `--replicas`, or a follower has no connection.
+- `/readyz`: 503 with a reason if a stream is shut, followers are missing for `--replicas`, or a follower has no connection. For a member of a cluster: if it knows no primary, has not caught up yet, or is a primary without a majority.
 - `/metrics`: for Prometheus.
 
 Worth an alert:
@@ -112,6 +145,9 @@ Worth an alert:
 | Metric | |
 |---|---|
 | `bloodstream_stream_failed`, `bloodstream_streams_damaged` above 0 | a stream is out of service |
+| `bloodstream_cluster_has_primary` is 0 | nobody can publish |
+| `bloodstream_cluster_joined` is 0 for long | a member lost data and cannot catch up. One more failure stops the cluster |
+| `bloodstream_cluster_term` growing again and again | the primary changes too often: look at the network and the disks |
 | `bloodstream_follower_silent_seconds` above 10, or no such line | a follower is gone |
 | `bloodstream_follower_behind_bytes` growing | a follower is too slow |
 | `bloodstream_consumer_waiting` growing | workers are too slow, or there are none |
@@ -138,7 +174,7 @@ Memory: about 115 bytes for each subject with a message in the log, about 105 by
 
 **The log says `dropped … bytes after the last whole commit`.** The server was killed while it wrote. Those bytes were never confirmed. They are kept in a `.torn` file next to the segment, which you can delete.
 
-**A stream is out of service because its files are damaged.** `bloodstream verify --dir …` names the file and the position, also while the server runs. On a follower, or if there is one, this heals itself: promote the follower, or delete the stream's directory on the follower. On a server without followers take the stream's directory from a backup.
+**A stream is out of service because its files are damaged.** `bloodstream verify --dir …` names the file and the position, also while the server runs. On a follower, or if there is one, this heals itself: promote the follower, or delete the stream's directory on the follower. On a server without followers take the stream's directory from a backup. If there is none, you can keep what comes before the damage: stop the server, copy the stream's directory to a safe place, and delete the file `flushed` in it if the damage is in the newest segment. On the next start the server drops everything from the damage on, confirmed messages included, and puts the bytes into a `.torn` file.
 
 **`is in use by another server`.** Only one process can have a data directory. Do not put it on a network file system: locks and flushes do not mean the same there.
 

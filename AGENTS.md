@@ -4,22 +4,23 @@ For coding agents, and for people in a hurry.
 
 ## What this is
 
-Event streaming for agents in Blood: a server with one durable log per stream, a client, a command line tool and an MCP server. It is version 0.1, with replication and manual failover, and has no users in production yet.
+Event streaming for agents in Blood: a server with one durable log per stream, a client, a command line tool and an MCP server. It is version 0.2, with clusters that elect their primary, and has no users in production yet.
 
 ## Layout
 
 | | |
 |---|---|
 | `core/` | record format, subjects, wire protocol, state of the work queues. `caps: []` |
-| `server/` | the log on disk (`stream`, `segment`), copies of it (`copy`), replication (`follow`), requests (`engine`), sockets (`serve`) |
+| `server/` | the log on disk (`stream`, `segment`), copies of it (`copy`), replication (`follow`), elections (`cluster`), requests (`engine`), sockets (`serve`) |
 | `client/` | the blocking client |
 | `cli/` | commands, `bench`, `mcp` |
 | `clients/python/` | the Python client. It shares no code with the server on purpose: it checks the protocol |
 | `clients/typescript/` | the TypeScript client, with tests of its own |
+| `model/` | the TLA+ model of the cluster |
 | `web/` | the engine of the server as a WebAssembly module, on a simulated disk |
 | `examples/board/` | the message board: the same code in the browser and against a server |
 | `site/` | the website, published by `.github/workflows/site.yml`. [site/README.md](site/README.md) has the commands |
-| `tests/` | `end_to_end.py`, `fuzz.py`, `soak.py` and `tls.py` against a real server process |
+| `tests/` | `end_to_end.py`, `cluster.py`, `chaos.py`, `fuzz.py`, `soak.py` and `tls.py` against real server processes |
 | `deploy/` | systemd, container, HAProxy |
 
 ## Commands
@@ -33,9 +34,12 @@ blood lint
 blood test
 blood build --release bloodstream.cli.main -o bloodstream
 python3 tests/end_to_end.py ./bloodstream            # add names to run only these
+python3 tests/cluster.py ./bloodstream               # failover, rolling restarts, new disks
+python3 tests/chaos.py ./bloodstream 60               # after a change to the cluster
 python3 tests/fuzz.py ./bloodstream 20                # after a change to parsing
 blood test server --engine native --seeds 300         # crash tests with more cases, after a change to the log
-tools/mutants.sh                                     # after a change to server/stream.blood or server/copy.blood
+tools/mutants.sh                                     # after a change to server/stream.blood, copy.blood or cluster.blood
+tools/model.sh                                       # after a change to the rules of the cluster, needs Java
 ```
 
 ## Hard rules

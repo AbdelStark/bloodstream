@@ -1,5 +1,5 @@
 # The image holds one static program and nothing else. The context is an unpacked release archive:
-#     docker build -f deploy/Dockerfile -t bloodstream bloodstream-0.1.0-x86_64-unknown-linux-musl
+#     docker build -f deploy/Dockerfile -t bloodstream bloodstream-0.2.0-x86_64-unknown-linux-musl
 FROM scratch
 COPY bloodstream /bloodstream
 COPY LICENSE-MIT LICENSE-APACHE third-party /licenses/

@@ -39,6 +39,25 @@ priv struct StreamInfo {
 }
 
 @derive(std.Json)
+priv struct MemberInfo {
+    name: str
+    /// Whether this server has a connection to it. Always true for itself.
+    connected: bool
+}
+
+/// The cluster, as this server sees it.
+@derive(std.Json)
+priv struct ClusterInfo {
+    node: str
+    /// The member that takes the writes, or "" while there is none.
+    primary: str
+    term: u64
+    /// Whether this server votes and its copy counts. Not after it lost data, until it has all of it again.
+    joined: bool
+    members: Vec<MemberInfo>
+}
+
+@derive(std.Json)
 priv struct ServerInfo {
     version: str
     role: str
@@ -49,6 +68,8 @@ priv struct ServerInfo {
     delivered: u64
     /// Streams that are out of service because their files are damaged.
     damaged: Vec<str>
+    /// Only for a member of a cluster.
+    cluster: Option<ClusterInfo>
     streams: Vec<StreamInfo>
 }
 
@@ -57,6 +78,7 @@ priv fn info(e: Engine, name: str, grant: Option<u64>, mono: u64) -> str fails {
     let streams: Vec<StreamInfo> = []
     for t in e.topics {
         let s = t.stream
+        if s.name == ROSTER || t.doomed is .Some(_) { continue }
         if name != "" && s.name != name { continue }
         if grant is .Some(g) { if !e.grants[g].covers(s.name) { continue } }
         let consumers: Vec<ConsumerInfo> = []
@@ -79,6 +101,6 @@ priv fn info(e: Engine, name: str, grant: Option<u64>, mono: u64) -> str fails {
     let sync = match e.sync { .Always => "always", .Interval => "interval", .Never => "never" }
     std.json.encode(ServerInfo {
         version: VERSION, role: if e.source is .Some(_) { "follower" } else { "primary" }, lineage: e.lineage.id.clone(),
-        replicas: e.replicas, sync, published: e.stats.published, delivered: e.stats.delivered, damaged: e.damaged.clone(), streams,
+        replicas: e.replicas, sync, published: e.stats.published, delivered: e.stats.delivered, damaged: e.damaged.clone(), cluster: cluster_info(e), streams,
     })
 }

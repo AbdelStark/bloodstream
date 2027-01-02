@@ -1,5 +1,5 @@
-"""Feeds a real server damaged requests, extreme numbers, damaged answers of a primary
-and damaged files.
+"""Feeds a real server damaged requests, extreme numbers, damaged answers of a primary,
+noise between the members of a cluster, and damaged files.
 
     python3 tests/fuzz.py path/to/bloodstream [seconds] [seed]
 
@@ -10,6 +10,7 @@ must not notice. Prints the seed, so that a failure can be repeated.
 import os
 import random
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -18,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from harness import PROGRAM, Server, bs
+from harness import PROGRAM, Server, bs, free_ports
 
 SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 20
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 32)
@@ -225,6 +226,87 @@ def damaged_answers(rng, end):
     return f"{rounds} rounds"
 
 
+def damaged_members(rng, end):
+    """The same between the members of a cluster, in both directions. They may end with a message,
+    or never agree again. They must not crash, and what is in their logs must be whole."""
+    rounds = ended = 0
+    noise = [0.0]
+
+    def tunnel(port):
+        """Forwards to `port`, with some bytes bent."""
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def carry(a, b):
+            try:
+                while x := a.recv(1 << 16):
+                    b.sendall(bend(rng, x) if rng.random() < noise[0] else x)
+            except OSError:
+                pass
+            for x in (a, b):
+                try:
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def serve():
+            while True:
+                try:
+                    a = listener.accept()[0]
+                except OSError:
+                    return
+                try:
+                    b = socket.create_connection(("127.0.0.1", port))
+                except OSError:
+                    a.close()
+                    continue
+                threading.Thread(target=carry, args=(a, b), daemon=True).start()
+                threading.Thread(target=carry, args=(b, a), daemon=True).start()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return listener
+
+    while time.monotonic() < end:
+        ports = free_ports(3)
+        doors = [tunnel(p) for p in ports]
+        spec = ",".join(f"n{i}=127.0.0.1:{d.getsockname()[1]}" for i, d in enumerate(doors))
+        servers = [Server("--listen", f"127.0.0.1:{p}", "--cluster", spec, "--node", f"n{i}", "--election-ms", "200") for i, p in enumerate(ports)]
+        noise[0] = 0.0
+        until_noise = time.monotonic() + 1
+        stop = min(end, time.monotonic() + 8)
+        try:
+            while time.monotonic() < stop:
+                if time.monotonic() > until_noise:
+                    noise[0] = 0.02
+                for s in servers:
+                    if s.process.poll() is not None:
+                        assert s.process.returncode == 1, f"a member died with {s.process.returncode}:\n{''.join(s.log[-20:])}"
+                        ended += 1
+                        s.start()
+                try:
+                    with bs.connect([f"127.0.0.1:{p}" for p in ports], timeout=1) as c:
+                        name = f"s{rng.randrange(4)}"
+                        try:
+                            c.create_stream(name, segment_bytes=65_536)
+                        except bs.Refused:
+                            pass
+                        for _ in range(20):
+                            c.publish_batch(name, [bs.Draft("x", rng.randbytes(rng.randrange(3000))) for _ in range(rng.randrange(1, 9))])
+                            rounds += 1
+                except (bs.Lost, bs.Refused, OSError):
+                    time.sleep(0.02)
+            for s in servers:
+                if s.process.poll() is None:
+                    s.stop(signal.SIGKILL)
+                check = subprocess.run([PROGRAM, "verify", "--dir", s.dir.name], capture_output=True, text=True)
+                assert check.returncode == 0, check.stdout
+        finally:
+            for s in servers:
+                s.__exit__()
+            for d in doors:
+                d.close()
+    return f"{rounds} batches, {ended} members ended with a message"
+
+
 def damaged_files(rng, end):
     n = refused = 0
     with Server() as s, s.client() as c:
@@ -272,7 +354,7 @@ def damaged_files(rng, end):
 
 
 def main():
-    print(f"seed {SEED}, {SECONDS:g} s for each of 4 parts", flush=True)
+    print(f"seed {SEED}, {SECONDS:g} s for each of 5 parts", flush=True)
     failed = []
 
     def part(f):
@@ -283,7 +365,7 @@ def main():
             print(f"FAIL  {f.__name__}: {type(e).__name__}: {str(e)[:3000]}", flush=True)
             raise
 
-    threads = [threading.Thread(target=part, args=(f,)) for f in (damaged_requests, extreme_numbers, damaged_answers, damaged_files)]
+    threads = [threading.Thread(target=part, args=(f,)) for f in (damaged_requests, extreme_numbers, damaged_answers, damaged_members, damaged_files)]
     [t.start() for t in threads]
     [t.join() for t in threads]
     return 1 if failed else 0

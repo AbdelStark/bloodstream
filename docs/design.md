@@ -38,6 +38,8 @@ A queue is a fold over its events: `Create`, `Deliver`, `Settle`, `Release`, `Ex
 
 A batch is marked record by record: all but the last one say that more follows. On start the server reads the active segment, checks every checksum, and keeps everything up to the last complete batch. Whatever follows is the end of a write that was never acknowledged. It is moved to a `.torn` file next to the log and not thrown away.
 
+Damage can look the same as a write that was cut off. So the server notes in a small file, `flushed`, how far the log was flushed, after every flush. The note itself is flushed about once a second. After a loss of power it may be an older one, and that is still true. If the log ends before the address in the note, the server refuses to open the stream. What remains open is damage to the commits of the last second or so before a loss of power, longer if many streams are written at once.
+
 A finished segment was flushed before the next one appeared, so damage there is not a torn write. The server refuses to open the stream and says where the damage is.
 
 Each finished segment has a small index file. It is a cache: if it is missing or wrong, the segment is read instead.
@@ -54,9 +56,31 @@ After a restart such a primary does not know what its followers have. It shows n
 
 The primary sends only what it has flushed. Otherwise a power cut could leave a follower with more than its primary.
 
-**Who is the primary** is decided outside. The servers guard against mistakes instead: every promotion starts a lineage, a random number, and remembers the ones before it. A follower copies only within its lineage or from one that continues it, and every question carries a checksum of the last bytes before the address. Records have a time and a checksum, so logs that took different ways do not agree there. A primary is never turned into a follower with its old data, because its log can have an end that was never confirmed.
+**Who is the primary** is decided outside, unless the servers form a cluster (see below). They guard against mistakes instead: every promotion starts a lineage, a random number, and remembers the ones before it. A follower copies only within its lineage or from one that continues it, and every question carries a checksum of the last bytes before the address. Records have a time and a checksum, so logs that took different ways do not agree there. A primary is never turned into a follower with its old data, because its log can have an end that was never confirmed.
 
-Consensus, with automatic elections, would remove the person from this. It needs a majority of three servers and a protocol that is hard to get right, and it is the next large step. See the [roadmap](../ROADMAP.md).
+## Clusters
+
+Three to nine servers can choose the primary themselves. The protocol is a relative of Raft. There is one primary and one term for all streams, but every stream keeps its own log, and the logs are copied as they are for a follower. So nothing is written twice, and the lessons of the single log hold.
+
+**Terms.** A server that has not heard the primary for a while asks the others whether they would vote for it. Only if a majority would, it begins a new term and asks for real votes. A member votes once in a term, and its vote is on the disk before it is sent. This extra question keeps a member with a bad connection from disturbing the others.
+
+**The winner fetches before it leads.** Since every stream has its own log, no member needs to have the best copy of all of them. A vote therefore comes with a list: for every stream, the last term and the length of the log. The winner takes the best copy of each stream from its voters, which means the later last term and then the longer log. Anything that was confirmed is on a majority, every majority shares a member with the voters, and so the best copy has it. Then the winner writes a record with its term into every log and begins.
+
+**What is confirmed.** A commit counts once a majority has it on the disk, and only if the record of the current term is before it. Without the second rule a message from an old term could be confirmed and then lost in a later election.
+
+**Logs that went apart.** A member that was the primary can have an end that nobody else has. It asks the new primary to go on from its address, with the last term and a checksum of its log. If they do not fit, the answer names the place where the two logs part, and the member cuts there. What it cuts was never confirmed.
+
+**The roster.** Which streams exist is itself a log, `$cluster`, with the name, the identity and the limits of each stream. A stream counts from the moment its entry is confirmed, and no message in it is confirmed before that. A deleted stream keeps its files until the deletion is confirmed. A primary that inherits a deletion which is not confirmed yet does not touch that stream, because the deletion can still be undone.
+
+**Lost disks.** The proof above needs members that do not forget. A member with an empty or a damaged disk does forget, its own votes too. So it does not vote and its copies do not count until two things are true: it has everything that the primary had when the member came back, and a majority without it has confirmed after that moment that the primary is still the primary. A cluster of three survives one lost disk at a time.
+
+**Founding.** A new cluster has no majority to ask. It begins only when all members answer and none of them has been in a cluster. If one of them has streams, it founds the cluster with them. If two have, a person has to decide.
+
+**Stepping down.** A primary that no majority has answered for a while stops taking requests. One that was paused, as a virtual machine can be, notices this before it does anything else. On `SIGTERM` a primary asks the member with the most to stand at once.
+
+**Readers.** A reader at the primary sees what is confirmed. A reader at a follower sees what that follower knows to be confirmed, which is a moment behind. So a reader never sees a message that is taken back.
+
+[model/Cluster.tla](../model/Cluster.tla) describes these rules for one stream, with crashes and lost disks, and the model checker TLC goes through every state of small clusters. It found that copies of a member with a new disk must not count, which the first design had missed. The model is smaller than the code: it has no roster, no time and no network that reorders. The simulation in `server/cluster_tests.blood` covers those.
 
 ## What `--sync` means
 
@@ -70,4 +94,4 @@ Flush means `fdatasync` on Linux. It is as good as the disk's promise.
 
 ## Left out
 
-Automatic failover, TLS in the server, partitions, compaction by key, queries over payloads, a browser interface.
+TLS in the server, a change of the members of a cluster while it runs, partitions, compaction by key, queries over payloads, a browser interface.

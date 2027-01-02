@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # Breaks a copy of the stream code in one way at a time and expects the power-cut tests to notice.
 # A test suite that passes with the flush removed would prove nothing about the flush.
 set -u
@@ -19,8 +19,15 @@ if text.count(old) != 1:
     sys.exit(f"{path}: expected the text once: {old}")
 open(path, "w").write(text.replace(old, new))
 PY
-  (cd "$dir" && blood test --db "$dir/.db" server -k cut -k copy --engine native --shrink-probes 0 >log 2>&1
-    blood test --db "$dir/.db" server -k cut -k copy --engine native --seeds 60 --shrink-probes 0 >>log 2>&1) &
+  if [ -n "${5:-}" ]; then tests="$5"; else tests=60; fi
+  (cd "$dir" && blood test --db "$dir/.db" server -k cut -k copy -k damage --engine native --shrink-probes 0 >log 2>&1
+    BLOOD_TEST_TIMEOUT_MS=300000 blood test --db "$dir/.db" server -k cut -k copy --engine native --seeds "$tests" --shrink-probes 0 >>log 2>&1) &
+}
+
+# The same for the rules of a cluster, which take more lives of a cluster to notice.
+rule() { # name, text to replace, replacement, seeds
+  while [ "$(jobs -r | wc -l)" -ge "${JOBS:-4}" ]; do sleep 1; done
+  mutant "$1" server/cluster.blood "$2" "$3" "${4:-1200}"
 }
 
 # The unchanged code must pass, or a catch means nothing.
@@ -34,6 +41,23 @@ mutant copy-without-flush server/copy.blood 'write_file(s.active, piece.addr - p
             sync_file(s.active)?' 'write_file(s.active, piece.addr - piece.base, b)?'
 mutant ship-before-flush server/stream.blood 's.sync == .Never { s.tail_addr }' 'true { s.tail_addr }'
 mutant take-unchecked server/copy.blood 'if !r.intact(b) { fail Damaged { what: "the copy of segment $base is damaged" } }' ''
+mutant no-watermark server/stream.blood 'if base + good < safe {' 'if false {'
+rule vote-in-memory '    c.file.voted = voted.clone()
+    save_cluster(e.dir, c.file)?' '    c.file.voted = voted.clone()'
+rule keep-own-log '    if b.2 == cl.links.len() { return }' '    if b.2 <= cl.links.len() { return }'
+rule take-shortest 'h.last_term == b.0 && h.end > b.1' 'h.last_term == b.0 && h.end < b.1'
+rule vote-without-data '        cl.file.id = id.clone()
+        e.lineage.id = id' '        cl.file.id = id.clone()
+        cl.file.joined = true
+        e.lineage.id = id'
+rule join-at-once '    if k.life.is_empty() { return false }' '    if k.life.is_empty() { return false } else { return true }' 10900:100
+rule vote-after-damage '    c.file.joined = false
+' ''
+rule delete-at-once '{ at <= seen }' '{ true }'
+rule new-term-for-deleted 't.begun = std.u64.MAX; continue }' 't.begun = t.stream.begin_term(cl.file.term); continue }'
+rule confirm-before-listed '    if t.listed > roster { return }
+' '' 1
+rule answer-after-the-fall 'for c in mut conns { if c.fd != -1 && !c.upstream &&' 'for c in mut conns { if c.fd == -7 && !c.upstream &&'
 wait
 for dir in "$work"/*/; do
   name=$(basename "$dir")

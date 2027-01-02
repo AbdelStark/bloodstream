@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds dist/bloodstream-<version>-<target>.tar.gz for this machine.
-# Usage: tools/release.sh 0.1.0
+# Usage: tools/release.sh 0.2.0
 set -eu
 cd "$(dirname "$0")/.."
 version=$1

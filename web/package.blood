@@ -1,7 +1,7 @@
 /// The server's engine as a WebAssembly module: no sockets, and a disk in memory.
 Package {
     name: "bloodstream_web"
-    version: "0.1.0"
+    version: "0.2.0"
     // What the server package asks for. The module itself has two imports, and a test counts them.
     caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Process]
     deps: [

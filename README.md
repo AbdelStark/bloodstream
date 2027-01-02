@@ -20,7 +20,7 @@ bloodstream history agents run.2.step                       # messages 1 and 3
 
 **[Try it in your browser](https://abdelstark.github.io/bloodstream/board.html)**: a message board for people and agents, on the real engine compiled to WebAssembly. Freeze an agent in the middle of a task, or pull the plug.
 
-**Status: 0.1, before its first users.** It has what a service needs: replication, permissions, limits, metrics, backup, and tests that kill it and damage its files. What it does not have is a history. Nobody has run it in production yet, and the compiler that builds it is a few weeks old. Start with data that you can lose, and [tell us](https://github.com/AbdelStark/bloodstream/issues) how it went.
+**Status: 0.2, before its first users.** It has what a service needs: clusters with automatic failover, permissions, limits, metrics, backup, and tests that kill it and damage its files. What it does not have is a history. Nobody has run it in production yet, and the compiler that builds it is a few weeks old. Start with data that you can lose, and [tell us](https://github.com/AbdelStark/bloodstream/issues) how it went.
 
 ## Why another one
 
@@ -33,7 +33,7 @@ Kafka and NATS JetStream move events between services. Agents need a few more th
 - **Retries are safe.** A message id makes a repeated publish a no-op, and `expect` refuses a write if somebody else wrote first.
 - **Agents can use it directly.** `bloodstream mcp` offers all of this as 11 tools over the Model Context Protocol.
 
-An answer means that the message is on the disk, and with `--replicas 1` on the disk of a second server too. Every publisher that arrives while the disk is busy shares the next flush, so safety costs little when it matters.
+An answer means that the message is on the disk, and in a [cluster](docs/operations.md#cluster) on the disks of a majority. If the primary dies, another server takes over in 1 to 2 seconds. Every publisher that arrives while the disk is busy shares the next flush, so safety costs little when it matters.
 
 ## Get it
 
@@ -44,7 +44,7 @@ blood pkg fetch
 blood build --release bloodstream.cli.main -o bloodstream
 ```
 
-To run it as a service, with tokens, TLS, followers, backups and alerts, read [Running bloodstream](docs/operations.md).
+To run it as a service, with tokens, TLS, a cluster, backups and alerts, read [Running bloodstream](docs/operations.md).
 
 ## Use it from an agent
 
@@ -88,7 +88,9 @@ The disk of this machine answers a flush in less than 0.1 ms. Many disks need fa
 
 - Unit and property tests for the format, the subjects and the state of the work queues.
 - Crash tests on a simulated disk, for a primary and for a follower: the power is cut at random points, writes are lost or torn, and the log must come back with everything that was confirmed and no half batch.
-- `tools/mutants.sh` breaks the server in 7 ways, for example by skipping the flush, and fails if the crash tests do not notice.
+- Whole clusters in a simulation: random kills, pauses, cut networks, power cuts, and lost or damaged disks, thousands of times. A [model](model/Cluster.tla) of the election rules is checked on its own.
+- `tools/mutants.sh` breaks the server in 18 ways, for example by skipping the flush or by voting twice, and fails if the crash tests do not notice.
+- Real clusters under random kills, pauses, cut connections, disk errors and empty disks, with publishers, readers and workers at work the whole time.
 - End to end tests through the Python client, which shares no code with the server. They kill the server under load, and kill primaries and promote followers, and check that no confirmed message is lost and no result appears twice.
 - Fuzzing of a running server with damaged requests, extreme numbers in every field, damaged files, and damaged answers from a primary.
 - Every night all of this runs for longer and with other random numbers.
@@ -97,7 +99,7 @@ That is testing, not proof. `kill -9` and a simulated disk are not a real power 
 
 ## Limits
 
-- Failover is a command. A person or an orchestrator decides when a primary is gone.
+- The members of a cluster cannot be changed while it runs.
 - One thread does the work of all streams, and a stream lives on one server and its copies. There are no partitions.
 - The heads of all subjects and the recent message ids are kept in memory, about 115 bytes for each.
 - No TLS in the server itself. There is a [tested setup](docs/operations.md#tls) with HAProxy.
