@@ -302,5 +302,7 @@ pub struct Bench {
     pub pipeline: u64
     @cli.Command(help: "stream to use; it is created, and deleted in the end", default: "bench")
     pub stream: str
+    @cli.Command(help: "spread the connections over so many streams; only for --mode pub", default: "1")
+    pub streams: u64
     pub remote: Remote
 }

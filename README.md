@@ -80,15 +80,15 @@ with bloodstream.connect() as s:
 
 ## Numbers
 
-Messages of 256 bytes, one stream, server and client on the same virtual machine with 4 vCPUs (Intel Xeon), ext4, median of 3 runs on 2027-01-01. In this table every answer waits for the disk.
+Messages of 256 bytes, one stream, server and client on the same virtual machine with 4 vCPUs (Intel Xeon), ext4, median of 3 runs, bloodstream on 2027-01-02 and the others on 2027-01-01. In this table every answer waits for the disk.
 
-| | bloodstream | with one follower | NATS JetStream 2.15.4 | Kafka 4.4.0 |
+| | bloodstream | a cluster of 3 | NATS JetStream 2.15.4 | Kafka 4.4.0 |
 |---|---:|---:|---:|---:|
-| Publish, one message in each request | 2,060,000/s | 973,000/s | 13,700/s | |
-| Publish, the client makes batches | 2,700,000/s | 1,290,000/s | | 810,000/s |
-| One publish at a time, p50 | 97 µs | 231 µs | 173 µs | |
+| Publish, one message in each request | 2,020,000/s | 1,100,000/s | 13,700/s | |
+| Publish, the client makes batches | 2,890,000/s | 1,300,000/s | | 810,000/s |
+| One publish at a time, p50 | 100 µs | 159 µs | 173 µs | |
 
-The disk of this machine answers a flush in less than 0.1 ms. Many disks need far longer, and then every system in the table is slower. The follower ran on the same machine, so no network is in its numbers. The clients differ, and NATS and Kafka flush less often by default because they count on replication, with which they were not measured. [docs/benchmarks.md](docs/benchmarks.md) has the commands, the results without flushing, and what the comparison leaves out.
+The disk of this machine answers a flush in less than 0.1 ms. Many disks need far longer, and then every system in the table is slower. The members of the cluster ran on the same machine, so no network is in their numbers. The clients differ, and NATS and Kafka flush less often by default because they count on replication, with which they were not measured. [docs/benchmarks.md](docs/benchmarks.md) has the commands, the results without flushing, and what the comparison leaves out.
 
 ## How it is checked
 
