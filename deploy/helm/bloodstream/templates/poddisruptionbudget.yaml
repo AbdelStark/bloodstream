@@ -1,0 +1,12 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+# One member at a time, when machines are drained.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "bloodstream.name" . }}
+  labels: {{- include "bloodstream.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "bloodstream.selector" . | nindent 6 }}
+{{- end }}

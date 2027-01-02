@@ -8,7 +8,7 @@ pub struct Histogram {
     total: u64
 }
 
-priv const BUCKETS_US: [u64; 10] = [50, 100, 250, 500, 1000, 2500, 5000, 10_000, 100_000, 1_000_000]
+priv const BUCKETS_US: [u64; 14] = [50, 100, 250, 500, 1000, 2500, 5000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000]
 
 pub fn Histogram.new() -> Histogram { Histogram { counts: Vec.filled(BUCKETS_US.len(), 0u64), sum_us: 0, total: 0 } }
 
@@ -82,6 +82,8 @@ priv fn metrics(l: Loop, e: Engine, now: Now) -> str {
     out.push("bloodstream_info{version=\"$VERSION\",role=\"$role\"} 1\n")
     single(mut out, "streams_damaged", "gauge", "Streams that are out of service because their files are damaged.", e.damaged.len())
     single(mut out, "connections", "gauge", "Open connections.", l.open)
+    single(mut out, "max_connections", "gauge", "The limit --max-connections.", l.max_connections)
+    single(mut out, "max_bytes", "gauge", "The limit --max-bytes for the size of all logs, 0 without one.", e.limits.max_bytes)
     single(mut out, "connections_rejected_total", "counter", "Connections above the limit.", l.rejected)
     single(mut out, "requests_total", "counter", "Requests.", e.stats.requests)
     single(mut out, "requests_refused_total", "counter", "Requests that were refused.", e.stats.refused)

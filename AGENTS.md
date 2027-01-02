@@ -18,7 +18,7 @@ Event streaming for agents in Blood: a server with one durable log per stream, a
 | `clients/typescript/` | the TypeScript client, with tests of its own |
 | `model/` | the TLA+ model of the cluster |
 | `tests/` | `end_to_end.py`, `cluster.py`, `chaos.py`, `fuzz.py`, `soak.py` and `tls.py` against real server processes |
-| `deploy/` | systemd, container, HAProxy |
+| `deploy/` | Helm chart with alerts and dashboard, Terraform for AWS, Docker Compose, systemd, container, HAProxy |
 
 ## Commands
 
@@ -35,6 +35,7 @@ python3 tests/cluster.py ./bloodstream               # failover, rolling restart
 python3 tests/chaos.py ./bloodstream 60               # after a change to the cluster
 python3 tests/fuzz.py ./bloodstream 20                # after a change to parsing
 blood test server --engine native --seeds 300         # crash tests with more cases, after a change to the log
+tests/kubernetes.sh IMAGE                            # after a change to the chart; also compose.sh and aws.sh
 tools/mutants.sh                                     # after a change to server/stream.blood, copy.blood or cluster.blood
 tools/model.sh                                       # after a change to the rules of the cluster, needs Java
 ```

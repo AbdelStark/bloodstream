@@ -5,6 +5,8 @@
 - Clusters: three to nine servers with `--cluster` and `--node` choose their primary themselves, and replace it when it dies. A message is confirmed once a majority has it. `SIGTERM` hands over first. A member with an empty or a damaged disk copies everything and only then votes again.
 - `/readyz`, `/metrics` and `info` speak about the cluster.
 - `backup` with several addresses finds the primary.
+- Deployment as code: a Helm chart, a Terraform module for AWS, and a cluster for Docker Compose. Alerts for Prometheus, runbooks for them, and a Grafana dashboard. The chart is published with each release, and the container image has a build attestation.
+- Metrics `max_bytes` and `max_connections`, and more steps in `round_seconds`. The log names the token when a request is refused for lack of permission.
 - Protocol: the requests `VOTE`, `BEAT` and `COPY`, and an optional last byte in `TOPICS`. Nothing changes for clients. Data of 0.1 opens as it is. Data of a cluster cannot be opened by 0.1.
 
 ## 0.1.1, 2027-01-02

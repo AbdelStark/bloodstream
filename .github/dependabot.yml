@@ -9,6 +9,18 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: docker-compose
+    directory: /deploy/compose
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: terraform
+    directory: /deploy/terraform/aws
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: npm
     directory: /clients/typescript
     schedule:

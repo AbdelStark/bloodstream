@@ -42,7 +42,13 @@ blood pkg fetch
 blood build --release bloodstream.cli.main -o bloodstream
 ```
 
-To run it as a service, with tokens, TLS, a cluster, backups and alerts, read [Running bloodstream](docs/operations.md).
+To see a cluster of three with a dashboard on your own machine, once there is a release:
+
+```sh
+docker compose -f deploy/compose/compose.yaml up --detach --wait      # Grafana is at http://127.0.0.1:3000
+```
+
+To run it as a service there is a [Helm chart](deploy/helm/bloodstream/README.md) for Kubernetes, a [Terraform module](deploy/terraform/aws/README.md) for AWS, and a [systemd unit](deploy/bloodstream.service). [Running bloodstream](docs/operations.md) has the rest: tokens, TLS, backups, and [runbooks](docs/runbooks.md) for every alert.
 
 ## Use it from an agent
 
@@ -90,6 +96,7 @@ The disk of this machine answers a flush in less than 0.1 ms. Many disks need fa
 - `tools/mutants.sh` breaks the server in 18 ways, for example by skipping the flush or by voting twice, and fails if the crash tests do not notice.
 - Real clusters under random kills, pauses, cut connections, disk errors and empty disks, with publishers, readers and workers at work the whole time.
 - End to end tests through the Python client, which shares no code with the server. They kill the server under load, and kill primaries and promote followers, and check that no confirmed message is lost and no result appears twice.
+- Clusters on Kubernetes, in Docker Compose and on Amazon Linux, deployed with the code in [deploy](deploy), while pods, machines and volumes go away under a publishing client.
 - Fuzzing of a running server with damaged requests, extreme numbers in every field, damaged files, and damaged answers from a primary.
 - Every night all of this runs for longer and with other random numbers.
 
@@ -108,7 +115,7 @@ The [roadmap](ROADMAP.md) says what is next.
 
 ## Documents
 
-[Operations](docs/operations.md) · [Design](docs/design.md) · [Protocol](docs/protocol.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Operations](docs/operations.md) · [Runbooks](docs/runbooks.md) · [Design](docs/design.md) · [Protocol](docs/protocol.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License
 

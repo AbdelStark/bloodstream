@@ -9,6 +9,14 @@ sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify bloodstream-*.tar.gz --repo AbdelStark/bloodstream
 ```
 
+There is code for the usual places, and the tests run all of it:
+
+| | |
+|---|---|
+| [deploy/helm/bloodstream](../deploy/helm/bloodstream/README.md) | a cluster on Kubernetes, with network policy, disruption budget, alerts and dashboard |
+| [deploy/terraform/aws](../deploy/terraform/aws/README.md) | a cluster on EC2, one member in each availability zone |
+| [deploy/compose](../deploy/compose/compose.yaml) | a cluster with Prometheus and Grafana on one machine, to try it |
+
 [deploy/bloodstream.service](../deploy/bloodstream.service) is a systemd unit with its installation steps in the first lines. The container image takes its data directory from a volume:
 
 ```sh
@@ -140,7 +148,7 @@ A snapshot of the whole file system, taken at one moment, works as well.
 - `/readyz`: 503 with a reason if a stream is shut, followers are missing for `--replicas`, or a follower has no connection. For a member of a cluster: if it knows no primary, has not caught up yet, or is a primary without a majority.
 - `/metrics`: for Prometheus.
 
-Worth an alert:
+[alerts.yaml](../deploy/helm/bloodstream/files/alerts.yaml) has alerts for Prometheus, the [runbooks](runbooks.md) say what to do about each, and [dashboard.json](../deploy/helm/bloodstream/files/dashboard.json) is for Grafana. What they look at:
 
 | Metric | |
 |---|---|
@@ -152,7 +160,8 @@ Worth an alert:
 | `bloodstream_follower_behind_bytes` growing | a follower is too slow |
 | `bloodstream_consumer_waiting` growing | workers are too slow, or there are none |
 | `bloodstream_round_seconds`, the slowest buckets | the disk is slow |
-| `bloodstream_requests_denied_total` growing | a wrong or old token |
+| `bloodstream_requests_denied_total` growing | a wrong or old token; the log names it |
+| `bloodstream_stream_bytes` together against `bloodstream_max_bytes` | publishing stops at the limit |
 | free space of the disk, from the system | see below |
 
 Delivered messages of a work queue that failed `max_deliver` times are in `$dead.<queue>.<subject>`: `bloodstream sub STREAM -f '$dead.>'`.

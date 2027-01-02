@@ -1,0 +1,11 @@
+apiVersion: v2
+name: bloodstream
+description: A bloodstream cluster, event streaming for agents, that chooses its primary itself
+type: application
+# The chart and the server have the same version and are released together.
+version: 0.2.0
+appVersion: 0.2.0
+kubeVersion: ">=1.28.0-0"
+home: https://github.com/AbdelStark/bloodstream
+sources:
+  - https://github.com/AbdelStark/bloodstream

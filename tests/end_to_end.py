@@ -813,6 +813,12 @@ def test_permissions():
                 until(lambda: len(everything(t.client())) == 1, "copy")
             with follower_of(s, env={"BLOODSTREAM_FOLLOW_TOKEN": "writer"}) as t:
                 until(lambda: any("forbidden" in x for x in t.log), "refusal")
+
+            def named():
+                refused("forbidden", writer.publish, "b", "x")
+                return any("refused the token writer" in x for x in s.log)
+            # One line in each second.
+            until(named, "the name of the token in the log")
             # A new file counts for the clients that are there already.
             token_file(tokens, root="admin", writer="read a")
             s.process.send_signal(signal.SIGHUP)

@@ -1,0 +1,94 @@
+# The values of the chart. values.schema.json checks them.
+
+# Members of the cluster: 3, 5, 7 or 9. 3 go on without one of them, 5 without two.
+# This cannot be changed later. To grow, found a new cluster from a backup.
+replicas: 3
+
+image:
+  repository: ghcr.io/abdelstark/bloodstream
+  # The version of the chart if empty.
+  tag: ""
+  # sha256:… pins the image, whatever happens to the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+auth:
+  # A secret with two keys. tokens.json is the file for --tokens, and follow-token is the token that
+  # the members use among themselves. Its entry in tokens.json needs the role "replica".
+  # See docs/operations.md.
+  existingSecret: ""
+  # Change this text after a change of the secret, and the members restart one after the other.
+  revision: ""
+  # Without tokens everybody who reaches the port can do everything. Only for tests.
+  allowAnonymous: false
+
+persistence:
+  # For each member. Use a block volume, never a network file system.
+  size: 20Gi
+  # The default class of the Kubernetes cluster if empty.
+  storageClass: ""
+  # What happens to the volumes when the chart is uninstalled: Retain or Delete.
+  whenDeleted: Retain
+
+server:
+  # Silence of the primary, in milliseconds, before the others choose a new one.
+  electionMs: 1000
+  maxConnections: 4096
+  maxStreams: 1024
+  # Publishing is refused above this size of all logs, so that the disk never fills up.
+  # 80 % of persistence.size if empty. 0 for no limit.
+  maxBytes: ""
+
+# Memory holds the heads of all subjects and the recent message ids, about 115 bytes for each.
+resources:
+  requests:
+    cpu: 500m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+# The end of the DNS names in this Kubernetes cluster.
+clusterDomain: cluster.local
+
+service:
+  annotations: {}
+
+networkPolicy:
+  enabled: true
+  # Who may connect as a client, as a list of NetworkPolicyPeer. Pods of the same namespace if empty.
+  clientsFrom: []
+  # Who may read /metrics, which asks for no token. All pods of the Kubernetes cluster if empty.
+  metricsFrom: []
+
+podDisruptionBudget:
+  enabled: true
+
+# Two members on one machine die together. With DoNotSchedule a member waits rather than share.
+spread:
+  hosts: DoNotSchedule
+  zones: ScheduleAnyway
+
+# These need the custom resources of the Prometheus operator.
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  labels: {}
+prometheusRule:
+  enabled: false
+  labels: {}
+# A ConfigMap that the sidecar of the Grafana chart finds by its label.
+dashboard:
+  enabled: false
+  labels:
+    grafana_dashboard: "1"
+
+podAnnotations: {}
+podLabels: {}
+# There is no program for arm64 yet.
+nodeSelector:
+  kubernetes.io/arch: amd64
+tolerations: []
+affinity: {}
+priorityClassName: ""
+terminationGracePeriodSeconds: 60
