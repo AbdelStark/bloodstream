@@ -1,0 +1,15 @@
+/// The server's engine as a WebAssembly module: no sockets, and a disk in memory.
+Package {
+    name: "bloodstream_web"
+    version: "0.2.0"
+    // What the server package asks for. The module itself has two imports, and a test counts them.
+    caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Process]
+    deps: [
+        Dep { name: "bloodstream", source: .Path { path: "../core" } }
+        Dep { name: "bloodstream_server", source: .Path { path: "../server" }, caps: [.Fs, .Net, .Clock, .Random, .Stdio, .Process] }
+    ]
+    ffi: Ffi {
+        symbols: ["bw_boot", "bw_start", "bw_connect", "bw_hang_up", "bw_send", "bw_round", "bw_receive", "bw_arm", "bw_is_cut", "bw_power_cut", "bw_image", "bw_image_read", "bw_host_entropy", "bw_host_log"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

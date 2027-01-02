@@ -1,0 +1,183 @@
+/// One server in memory: the engine, its clients and its disk.
+///
+/// The host works in rounds, as the loop of the real server does: `send` what clients have to say,
+/// call `round`, and only then `receive`. `site/js/machine.mjs` is such a host.
+namespace bloodstream.web
+
+pub struct Machine {
+    priv disk: u64
+    priv engine: Option<bloodstream.server.Engine>
+    priv conns: Vec<bloodstream.server.Conn>
+    priv next_gen: u64
+    priv tidy_at: u64
+    /// The last disk image that the host asked for.
+    priv image: std.bytes.Bytes
+}
+
+/// Longest disk image that a host may boot from.
+priv const MAX_IMAGE: u64 = 268_435_456
+
+priv fn new_machine() -> Machine {
+    Machine {
+        disk: new_disk(),
+        engine: .None, conns: [], next_gen: 1, tidy_at: 0, image: std.bytes.Bytes.new(),
+    }
+}
+
+/// Writes the files of `image` to the empty disk. `false` if it is not an image.
+priv fn load(m: Machine, image: [u8]) -> bool {
+    if image.len() > MAX_IMAGE { return false }
+    let r = std.bytes.Reader.new(image)
+    while !r.is_empty() {
+        let .Some((path, bytes)) = next_file(mut r) else { return false }
+        provide { Drive(m.disk) } {
+            let parent = std.path.parent(path) catch { std.NotFound {} => return false }
+            let _ = std.sim.Disk.run(.MakeDirAll { path: parent.clone() }) catch { _ => return false }
+            let _ = std.sim.Disk.run(.Write { path, bytes }) catch { _ => return false }
+        }
+    }
+    true
+}
+
+priv fn next_file(mut r: std.bytes.Reader) -> Option<(str, Vec<u8>)> {
+    let path_len = r.u32_le()?.to_u64()
+    let len = r.u32_le()?.to_u64()
+    let path = std.bytes.to_str(r.take(path_len)?) ?? return .None
+    let bytes = r.take(len)?
+    .Some((path.clone(), bytes.to_vec()))
+}
+
+/// Packs what the disk would keep without power. Answers the size.
+priv fn save(mut m: Machine) -> u64 {
+    m.image.clear()
+    provide { Drive(m.disk) } {
+        let out = std.sim.Disk.run(.Dump) catch { _ => return 0 }
+        if out is .Files { files } {
+            for (path, bytes) in files {
+                m.image.push_u32_le(path.len().to_u32())
+                m.image.push_u32_le(bytes.len().to_u32())
+                m.image.push_str(path)
+                m.image.push_bytes(bytes)
+            }
+        }
+    }
+    m.image.len()
+}
+
+/// Starts the server on what the disk holds. This is the recovery that the real server runs.
+priv fn start(mut m: Machine, wall: u64) -> bool needs { Host } {
+    provide { Drive(m.disk), HostRandom, HostLog } {
+        provide { std.sys.SimFs } {
+            let e = bloodstream.server.open_engine(bloodstream.server.Setup { dir: "/data" }, wall) catch {
+                bloodstream.server.Damaged { what } => { std.sys.Stdio.eprintln(what); return false },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); return false },
+            }
+            m.engine = .Some(move e)
+        }
+    }
+    true
+}
+
+/// Takes the slot of a new client.
+priv fn connect(mut m: Machine) -> u64 {
+    let gen = m.next_gen
+    m.next_gen += 1
+    let c = bloodstream.server.Conn.new(0, gen)
+    for i in 0..m.conns.len() { if m.conns[i].fd < 0 { m.conns[i] = c; return i } }
+    m.conns.push(c)
+    m.conns.len() - 1
+}
+
+priv fn hang_up(mut m: Machine, slot: u64) {
+    if slot < m.conns.len() { m.conns[slot] = bloodstream.server.Conn.new(-1, 0) }
+}
+
+priv fn is_open(m: Machine, slot: u64) -> bool { slot < m.conns.len() && m.conns[slot].fd >= 0 && !m.conns[slot].broken }
+
+/// Passes what client `slot` sent to the engine, as far as it is whole requests.
+priv fn send(mut m: Machine, slot: u64, bytes: [u8], now: bloodstream.server.Now) -> bool needs { Host } {
+    if !is_open(m, slot) { return false }
+    m.conns[slot].inbox.push_bytes(bytes)
+    let inbox = std.mem.take(mut m.conns[slot].inbox)
+    let at: u64 = 0
+    provide { Drive(m.disk), HostRandom, HostLog } {
+        provide { std.sys.SimFs } {
+            let .Some(e) = move std.mem.take(mut m.engine) else { return false }
+            e.set_time(now)
+            loop {
+                match bloodstream.frame_len(inbox, at, bloodstream.MAX_FRAME) {
+                    .Some(0) => break,
+                    .Some(n) => {
+                        e.handle(mut m.conns[slot], slot, inbox.view_of()[at..at + n], now)
+                        at += n
+                    },
+                    .None => { m.conns[slot].broken = true; break },
+                }
+            }
+            m.engine = .Some(move e)
+        }
+    }
+    inbox.consume(at)
+    m.conns[slot].inbox = inbox
+    !m.conns[slot].broken
+}
+
+/// Commits what was sent and answers it. Answers when to come back, on the clock of `now.mono`.
+priv fn round(mut m: Machine, now: bloodstream.server.Now) -> u64 needs { Host } {
+    let next = std.u64.MAX
+    provide { Drive(m.disk), HostRandom, HostLog } {
+        provide { std.sys.SimFs } {
+            let .Some(e) = move std.mem.take(mut m.engine) else { return next }
+            e.set_time(now)
+            if now.mono >= m.tidy_at {
+                e.tidy(now, true)
+                m.tidy_at = now.mono + 1000
+            }
+            next = e.settle_round(mut m.conns, now)
+            m.engine = .Some(move e)
+        }
+    }
+    next
+}
+
+/// Copies answers for client `slot` to `out`. `None` if the connection is gone.
+priv fn receive(mut m: Machine, slot: u64, mut out: [u8]) -> Option<u64> {
+    if !is_open(m, slot) { return .None }
+    let from = m.conns[slot].sent
+    let n = std.num.min(out.len(), m.conns[slot].safe - from)
+    for i in 0..n { out[i] = m.conns[slot].out.byte(from + i) }
+    m.conns[slot].sent += n
+    if m.conns[slot].sent == m.conns[slot].out.len() {
+        m.conns[slot].out.clear()
+        m.conns[slot].sent = 0
+        m.conns[slot].safe = 0
+    }
+    .Some(n)
+}
+
+/// Lets the power fail at the `at`-th change of the disk from now on, just before it or just after.
+priv fn arm(m: Machine, at: u64, before: bool) {
+    provide { Drive(m.disk) } {
+        let _ = std.sim.Disk.run(.Cut { at, before }) catch { _ => return }
+    }
+}
+
+/// Whether the power failed.
+priv fn is_cut(m: Machine) -> bool {
+    provide { Drive(m.disk) } {
+        let state = std.sim.Disk.run(.CutState) catch { _ => return false }
+        if state is .Cut { hit, .. } { return hit }
+    }
+    false
+}
+
+/// The machine loses its memory, its clients and every byte that was not flushed. `seed` decides
+/// which of those bytes reached the disk anyway.
+priv fn power_cut(mut m: Machine, seed: u64) {
+    m.engine = .None
+    m.conns.clear()
+    m.tidy_at = 0
+    provide { Drive(m.disk) } {
+        let _ = std.sim.Disk.run(.CutCrash { seed }) catch { _ => return }
+    }
+}
