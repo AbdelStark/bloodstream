@@ -39,7 +39,7 @@ $k create secret generic tokens --from-file=tokens.json="$work/tokens.json" --fr
 install() {
   helm upgrade --install bloodstream "$chart" --namespace "$space" --wait --timeout 5m --set auth.existingSecret=tokens \
     --set image.repository="${image%:*}" --set image.tag="${image##*:}" --set image.pullPolicy=Never \
-    --set persistence.size=1Gi --set persistence.whenDeleted=Delete --set resources.requests.cpu=50m \
+    --set backup.enabled=true --set backup.size=1Gi --set persistence.size=1Gi --set persistence.whenDeleted=Delete --set resources.requests.cpu=50m \
     --set-json 'networkPolicy.metricsFrom=[{"ipBlock": {"cidr": "0.0.0.0/0"}}]' "$@"
 }
 say install
@@ -49,7 +49,7 @@ helm test bloodstream --namespace "$space" --logs
 witness() {
   $k delete pod witness --ignore-not-found > /dev/null
   $k create configmap witness --from-file=tests/witness.py --from-file=clients/python/bloodstream.py --dry-run=client --output yaml | $k apply --filename - > /dev/null
-  sed -e "s/SECONDS/$1/" -e "s/SERVERS/$servers/" <<'POD' | $k apply --filename - > /dev/null
+  sed -e "s/SECONDS/$1/" -e "s/SERVERS/$servers/" -e "s/, \"STREAM\"/${2:+, \"$2\"}/" <<'POD' | $k apply --filename - > /dev/null
 apiVersion: v1
 kind: Pod
 metadata:
@@ -61,7 +61,7 @@ spec:
   containers:
     - name: witness
       image: python:3.13-alpine
-      command: [python3, -B, /test/witness.py, "SECONDS", "SERVERS"]
+      command: [python3, -B, /test/witness.py, "SECONDS", "SERVERS", "STREAM"]
       env: [{ name: BLOODSTREAM_TOKEN, valueFrom: { secretKeyRef: { name: tokens, key: follow-token } } }]
       securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
       volumeMounts: [{ name: test, mountPath: /test }]
@@ -111,6 +111,24 @@ $k rollout status statefulset bloodstream --timeout 3m
 for _ in $(seq 60); do if [ "$(metric "$lost" cluster_joined)" = 1 ]; then break; fi; sleep 1; done
 [ "$(metric "$lost" cluster_joined)" = 1 ]
 echo "$lost copied everything and votes again"
+
+say "everything is lost but the backup"
+witness 3 kept
+witnessed
+$k create job --from=cronjob/bloodstream-backup by-hand > /dev/null
+$k wait --for=condition=complete --timeout 3m job/by-hand > /dev/null
+$k logs job/by-hand | tail -2
+helm uninstall bloodstream --namespace "$space" --wait
+$k delete pvc --selector app.kubernetes.io/name=bloodstream --wait > /dev/null
+install --set restore.fromClaim=bloodstream-backup --set persistence.whenDeleted=Retain
+witness 3 kept
+witnessed
+$k logs witness | grep "^[1-9][0-9]* messages were there"
+# Once more: what is there already is never overwritten.
+helm uninstall bloodstream --namespace "$space" --wait
+if install --set restore.fromClaim=bloodstream-backup > "$work/again" 2>&1; then echo "it was" >&2; exit 1; fi
+grep "exists already" "$work/again"
+install
 
 say "the number of members cannot be changed"
 if install --set replicas=5 > "$work/five" 2>&1; then echo "it was" >&2; exit 1; fi

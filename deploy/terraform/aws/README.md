@@ -40,6 +40,12 @@ The subnets need a way to the internet or to endpoints of S3 and SSM, for the re
 
 The traffic is not encrypted by bloodstream. Most current instance types encrypt what goes between them inside a VPC, and the AWS documentation lists them. Across VPCs use a VPN or [HAProxy](../../haproxy.cfg).
 
+## Snapshots
+
+The Data Lifecycle Manager makes a snapshot of every volume each day and keeps seven of each. `snapshots = { every_hours = 6, keep = 28 }` changes that, and `snapshots = null` turns it off. A snapshot is what a loss of power would leave, and the server recovers from it in the same way.
+
+To go back to one: create a volume from it, attach it to the first member and mount it. Stop `bloodstream` on all members and move what is in `/var/lib/bloodstream` of each away. Then, on the first one, `bloodstream restore /mnt/snapshot --dir /var/lib/bloodstream`, give the files to the user `bloodstream`, and start all members. Snapshots of different members can differ by the last moments. Every one has what was confirmed before it, except that of a member that was behind.
+
 ## Later
 
 **Upgrade, or change a setting.** Change `release`, `instance_type` or whatever it is. A plan shows nothing for it, on purpose, because Terraform would change all members at once. Replace them one after the other:

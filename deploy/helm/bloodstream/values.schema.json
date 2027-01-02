@@ -34,6 +34,28 @@
         "whenDeleted": { "enum": ["Retain", "Delete"] }
       }
     },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "schedule": { "type": "string", "minLength": 1 },
+        "keep": { "type": "integer", "minimum": 1 },
+        "size": { "type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$" },
+        "storageClass": { "type": "string" },
+        "existingClaim": { "type": "string" },
+        "alertAfterHours": { "type": "integer", "minimum": 1 },
+        "resources": { "type": "object" }
+      }
+    },
+    "restore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fromClaim": { "type": "string" },
+        "copy": { "type": "string", "pattern": "^([0-9]{8}T[0-9]{6}Z)?$" }
+      }
+    },
     "server": {
       "type": "object",
       "additionalProperties": false,

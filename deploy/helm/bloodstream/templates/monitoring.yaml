@@ -28,6 +28,21 @@ metadata:
     {{- with .Values.prometheusRule.labels }}{{ toYaml . | nindent 4 }}{{ end }}
 spec:
 {{ .Files.Get "files/alerts.yaml" | indent 2 }}
+  {{- if .Values.backup.enabled }}
+    - name: bloodstream-backup
+      rules:
+        - alert: BloodstreamBackupTooOld
+          # Without any success the time since the CronJob exists counts.
+          expr: >-
+            time() - max by (namespace, cronjob) (
+              kube_cronjob_status_last_successful_time{namespace="{{ .Release.Namespace }}", cronjob="{{ $name }}-backup"}
+              or kube_cronjob_created{namespace="{{ .Release.Namespace }}", cronjob="{{ $name }}-backup"}
+            ) > {{ mul .Values.backup.alertAfterHours 3600 }}
+          labels: { severity: warning }
+          annotations:
+            summary: No backup of {{ $name }} has worked for {{ .Values.backup.alertAfterHours }} hours.
+            runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#no-backup
+  {{- end }}
 ---
 {{- end }}
 {{- if .Values.dashboard.enabled }}

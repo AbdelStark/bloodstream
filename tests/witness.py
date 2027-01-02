@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Publishes into a running cluster while somebody else breaks it, then reads everything back.
 
-    python3 witness.py SECONDS HOST:PORT,HOST:PORT,...
+    python3 witness.py SECONDS HOST:PORT,HOST:PORT,... [STREAM]
 
 It needs only the Python client, from the same directory or from `PYTHONPATH`. The token is in
-`BLOODSTREAM_TOKEN`. tests/compose.sh and tests/kubernetes.sh use it."""
+`BLOODSTREAM_TOKEN`. With the name of a stream it goes on with what is there, and leaves it there. tests/compose.sh and tests/kubernetes.sh use it."""
 
 import os
 import sys
@@ -14,7 +14,8 @@ import bloodstream as bs
 
 seconds, servers = float(sys.argv[1]), sys.argv[2].split(",")
 token = os.environ.get("BLOODSTREAM_TOKEN", "")
-stream = f"witness-{os.getpid()}-{int(time.time())}"
+kept = len(sys.argv) > 3
+stream = sys.argv[3] if kept else f"witness-{os.getpid()}-{int(time.time())}"
 
 
 def client(until):
@@ -44,6 +45,10 @@ while time.monotonic() < start + seconds:
             except bs.Refused as e:
                 if e.code != "already exists":
                     raise
+            if kept:
+                last_seq = c.info(stream)["streams"][0]["last_seq"]
+                told = {n: n + 1 for n in range(last_seq)}
+                print(f"{last_seq} messages were there", flush=True)
             made, last = True, time.monotonic()
             print("publishing", flush=True)
         n = len(told)
@@ -71,5 +76,6 @@ while len(found) < len(told):
     found += [(m.seq, bytes(m.payload).decode()) for m in got.messages]
     at = got.next
 assert found == [(told[n], str(n)) for n in range(len(told))], "what was read is not what was confirmed"
-c.delete_stream(stream)
+if not kept:
+    c.delete_stream(stream)
 print(f"{len(told)} messages confirmed, all there once and in order. Longest pause {longest:.2f} s", flush=True)

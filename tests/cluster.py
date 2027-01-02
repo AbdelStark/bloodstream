@@ -380,6 +380,32 @@ def test_tokens():
                 assert v.returncode == 0 and '"messages":1' in v.stdout.replace(" ", "") or "1 message" in v.stdout, v.stdout
 
 
+def test_restore_a_cluster():
+    """Everything is gone but a backup. A new cluster, here with five members, goes on from it."""
+    def bloodstream(*args):
+        p = subprocess.run([PROGRAM, *args], capture_output=True, text=True, timeout=30)
+        assert p.returncode == 0, p.stderr
+
+    with tempfile.TemporaryDirectory() as d:
+        with Cluster(3) as c:
+            c.led()
+            with c.client(timeout=5) as k:
+                k.create_stream("a")
+                k.create_consumer("a", "w")
+                for i in range(50):
+                    k.publish("a", "x", str(i).encode())
+            bloodstream("backup", d, "--keep", "3", "--server", ",".join(f"127.0.0.1:{x}" for x in c.ports))
+        with Cluster(5, first=lambda to: bloodstream("restore", d, "--dir", to)) as c:
+            c.led()
+            with c.client(timeout=5) as k:
+                until(lambda: [m.payload for m in everything(k)] == [str(i).encode() for i in range(50)], "the past")
+                assert k.publish("a", "x", b"goes on") == 51
+                assert len(k.pull("a", "w", max=99).messages) == 51
+            for s in c.servers:
+                with s.client(timeout=5) as k:
+                    until(lambda k=k: len(everything(k)) == 51, "the copy")
+
+
 def test_wrong_starts():
     def fails(what, *args, dir=None):
         with tempfile.TemporaryDirectory() as d:

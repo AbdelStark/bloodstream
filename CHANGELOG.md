@@ -9,6 +9,7 @@
 - Metrics `max_bytes` and `max_connections`, and more steps in `round_seconds`. The log names the token when a request is refused for lack of permission.
 - Streams that are written in the same round are flushed at the same time, on a primary and on the other members. With many busy streams that is a multiple of the speed.
 - The primary of a cluster sends a commit to the others while its own disk is still flushing it. On disks with a slow flush that halves the time until a message is confirmed.
+- `backup --keep 7` makes dated copies that share the files that did not change, and `--every 24` goes on doing so. `restore` puts a copy into an empty directory, also for a new cluster with another number of members. The chart has a CronJob for backups and can begin a cluster from one, Compose has both as services, and the Terraform module makes snapshots of the volumes.
 - `bloodstream change` and `change_stream` in the clients: new limits for a stream that exists.
 - Limits are kept more exactly. The files of a stream with `retain_bytes` have at most a quarter of that size, and a file ends when it is older than `retain_ms`. Before, a stream with a small limit or little traffic kept up to 256 MiB more than asked.
 - Protocol: the request `STREAM_CHANGE` for everybody. The requests `VOTE`, `BEAT` and `COPY`, and an optional last byte in `TOPICS`, for servers. Older clients work as they are. Data of 0.1 opens as it is. Data of a cluster cannot be opened by 0.1.

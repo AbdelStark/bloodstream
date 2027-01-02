@@ -12,6 +12,7 @@ mock_provider "aws" {
   mock_data "aws_ssm_parameter" { defaults = { value = "ami-0123456789abcdef0" } }
   mock_data "aws_iam_policy_document" { defaults = { json = "{}" } }
   mock_resource "aws_network_interface" { defaults = { private_ip = "10.0.0.9" } }
+  mock_resource "aws_iam_role" { defaults = { arn = "arn:aws:iam::123456789012:role/x" } }
   mock_resource "aws_ebs_volume" { defaults = { id = "vol-0abc" } }
 }
 
@@ -48,6 +49,25 @@ run "creates_three_members" {
   assert {
     condition     = length(aws_vpc_security_group_ingress_rule.clients) + length(aws_vpc_security_group_ingress_rule.networks) + length(aws_vpc_security_group_ingress_rule.metrics) == 0
     error_message = "nobody gets in by default"
+  }
+}
+
+run "snapshots" {
+  command = plan
+  assert {
+    condition     = aws_dlm_lifecycle_policy.snapshots[0].policy_details[0].schedule[0].retain_rule[0].count == 7 && alltrue([for v in aws_ebs_volume.member : v.tags["bloodstream:snapshots"] == "bloodstream"])
+    error_message = "every volume gets a snapshot a day, and a week of them stays"
+  }
+}
+
+run "no_snapshots" {
+  command = plan
+  variables {
+    snapshots = null
+  }
+  assert {
+    condition     = length(aws_dlm_lifecycle_policy.snapshots) == 0
+    error_message = "none if nobody wants them"
   }
 }
 

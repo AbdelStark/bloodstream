@@ -48,7 +48,7 @@ jobs:
           helm lint --strict deploy/helm/bloodstream --set auth.allowAnonymous=true
           for version in 1.28.0 1.37.0; do
             helm template x deploy/helm/bloodstream --kube-version "$version" --set auth.existingSecret=s \
-              --set serviceMonitor.enabled=true,prometheusRule.enabled=true,dashboard.enabled=true |
+              --set serviceMonitor.enabled=true,prometheusRule.enabled=true,dashboard.enabled=true,backup.enabled=true,restore.fromClaim=old |
               kubeconform -strict -summary -kubernetes-version "$version" -skip ServiceMonitor,PrometheusRule
           done
       - name: Terraform

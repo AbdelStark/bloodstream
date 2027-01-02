@@ -163,11 +163,60 @@ resource "aws_ebs_volume" "member" {
   throughput        = var.volume.throughput
   encrypted         = true
   kms_key_id        = var.volume_kms_key_arn
-  tags              = merge(local.tags, { Name = "${var.name}-${each.key}" })
+  tags              = merge(local.tags, { Name = "${var.name}-${each.key}", "bloodstream:snapshots" = var.name })
   # The data. To delete it on purpose, remove this line in a copy of the module.
   lifecycle {
     prevent_destroy = true
   }
+}
+
+# A server that is started on a snapshot finds what it would find after a loss of power at that moment,
+# and recovery is made for that.
+
+data "aws_iam_policy_document" "assume_snapshots" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["dlm.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "snapshots" {
+  count              = var.snapshots == null ? 0 : 1
+  name_prefix        = "${var.name}-snapshots-"
+  assume_role_policy = data.aws_iam_policy_document.assume_snapshots.json
+  tags               = local.tags
+}
+
+resource "aws_iam_role_policy_attachment" "snapshots" {
+  count      = var.snapshots == null ? 0 : 1
+  role       = aws_iam_role.snapshots[0].name
+  policy_arn = "arn:${data.aws_partition.this.partition}:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole"
+}
+
+resource "aws_dlm_lifecycle_policy" "snapshots" {
+  count              = var.snapshots == null ? 0 : 1
+  description        = "Snapshots of bloodstream ${var.name}"
+  execution_role_arn = aws_iam_role.snapshots[0].arn
+  state              = "ENABLED"
+  tags               = local.tags
+  policy_details {
+    resource_types = ["VOLUME"]
+    target_tags    = { "bloodstream:snapshots" = var.name }
+    schedule {
+      name      = "${var.snapshots.keep} times every ${var.snapshots.every_hours} hours"
+      copy_tags = true
+      create_rule {
+        interval = var.snapshots.every_hours
+      }
+      retain_rule {
+        count = var.snapshots.keep
+      }
+    }
+  }
+  depends_on = [aws_iam_role_policy_attachment.snapshots]
 }
 
 resource "aws_instance" "member" {

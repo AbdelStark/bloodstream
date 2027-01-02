@@ -39,6 +39,8 @@ pub enum Command {
     Verify(Verify)
     /// Copy all streams of a running server to a directory, or bring such a copy up to date.
     Backup(Backup)
+    /// Put a copy into an empty data directory, for a new server or the first member of a new cluster.
+    Restore(Restore)
     /// Measure a running server.
     Bench(Bench)
 }
@@ -109,7 +111,19 @@ pub struct Verify {
 pub struct Backup {
     @cli.Command(positional: true, help: "directory for the copy")
     pub dir: str
+    @cli.Command(help: "make a dated copy in the directory and keep this many; 0 for one copy without a date", default: "0")
+    pub keep: u64
+    @cli.Command(help: "go on and make a copy every so many hours; 0 for only one", default: "0")
+    pub every: u64
     pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Restore {
+    @cli.Command(positional: true, help: "a copy made by backup, or the directory of the dated ones, and then the newest")
+    pub from: str
+    @cli.Command(help: "data directory of the new server, which must be empty", default: "data")
+    pub dir: str
 }
 
 @derive(cli.Command)

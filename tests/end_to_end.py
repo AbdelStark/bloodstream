@@ -263,6 +263,45 @@ def test_old_messages_go_from_a_quiet_stream():
         assert [m.payload for m in c.pull("a", "w").messages] == [b"new"]
 
 
+def test_dated_backups():
+    with Server() as s, s.client() as c, tempfile.TemporaryDirectory() as d:
+        c.create_stream("a", segment_bytes=65_536, retain_ms=80_000_000)
+        c.create_consumer("a", "w")
+        where = (f"{d}/copies", "--keep", "2", "--server", f"127.0.0.1:{s.port}")
+        copies = lambda: sorted(n for n in os.listdir(f"{d}/copies") if n[0] != "." and n != "unfinished")
+        kept = []
+        for i in range(4):
+            for _ in range(100):
+                c.publish("a", "x", b"y" * 1000)
+            run("backup", *where)
+            kept = [*kept[-1:], copies()[-1]]
+            assert copies() == kept, (copies(), kept)
+            time.sleep(1.1)
+        # Finished files are there once, and every copy is whole.
+        first = f"{'0' * 20}.seg"
+        assert os.path.samefile(*(f"{d}/copies/{n}/streams/a/{first}" for n in kept))
+        for name, n in zip(kept, (300, 400)):
+            found = json.loads(run("verify", "--dir", f"{d}/copies/{name}").stdout)
+            assert (found["messages"], found["problems"]) == (n, []), found
+        # Damage in the last copy does not get into the next one.
+        with open(f"{d}/copies/{kept[1]}/streams/a/{first}", "r+b") as f:
+            f.seek(5000)
+            f.write(b"\xff")
+        run("backup", *where)
+        kept = copies()
+        assert json.loads(run("verify", "--dir", f"{d}/copies/{kept[1]}").stdout)["messages"] == 400
+        # A failure leaves the copies as they are, and a new server starts with the newest.
+        s.stop()
+        assert "does not answer" in run("backup", *where, code=1).stderr
+        assert copies() == kept
+        with Server(prepare=lambda to: run("restore", f"{d}/copies", "--dir", to)) as t, t.client() as e:
+            assert len(everything(e)) == 400 and e.info("a")["streams"][0]["retain_ms"] == 80_000_000
+            assert e.publish("a", "x", b"goes on") == 401
+            assert len(e.pull("a", "w", max=5).messages) == 5
+            assert "has data already" in run("restore", f"{d}/copies", "--dir", t.dir.name, code=1).stderr
+        assert "is not a copy" in run("restore", f"{d}/nothing", "--dir", f"{d}/other", code=1).stderr
+
+
 def test_token_and_garbage():
     with Server(env={"BLOODSTREAM_TOKEN": "secret"}) as s:
         refused("unauthorized", s.client)
