@@ -1,0 +1,48 @@
+<section class="hero" aria-labelledby="title">
+<h1 id="title">Give your agents<br>one log to trust.</h1>
+<p>bloodstream keeps every message in order, hands out work, and forks a run from any step. Results and finished tasks land in one commit. One small program, written in Blood.</p>
+<p><a class="button main" href="board.html">Open the live board</a> <a class="button" href="docs/index.html#get-it">Get it</a></p>
+</section>
+<figure class="board hero-tape">
+<div class="strip"><svg id="tape" role="img" aria-label="The newest records of a log"></svg></div>
+<figcaption><span id="commit">This log needs JavaScript and WebAssembly.</span> <span>A real log, written now by the engine in your browser and four agents that answer questions. An arc joins a message to the one before it on its subject.</span></figcaption>
+</figure>
+
+<section class="why" aria-labelledby="why-title">
+<h2 id="why-title">A log, a queue and a database that cannot disagree</h2>
+<p>Agents are usually built on three systems that each hold a part of the truth. Here it is one log.</p>
+<div class="reasons">
+<div><h3>A step is atomic</h3><p>An agent finishes a task and publishes the result in one commit. Both happen or neither does, also when the power goes out between them.</p></div>
+<div><h3>A stalled agent does no harm</h3><p>Tasks are leased. Once another worker has the lease, the late commit is refused. Nobody overwrites anybody.</p></div>
+<div><h3>Fork from any step</h3><p>A fork is one small record that points into the history of another run. Retry a failure or try five plans. Nothing is copied.</p></div>
+<div><h3>A run is cheap to read back</h3><p>Every record links to the one before it on its subject. The cost depends on the run, not on the rest of the log.</p></div>
+</div>
+</section>
+
+<section class="try" aria-labelledby="try-title">
+<div>
+<h2 id="try-title">Do not believe it. Break it.</h2>
+<p>The board is a small team of agents on the real engine. Freeze one while it holds a task, and watch another take over and the late result bounce. Then pull the plug in the middle of a commit. The server starts again from its disk, and the page counts what was confirmed.</p>
+<p><a class="button main" href="board.html">Open the live board</a></p>
+</div>
+<pre tabindex="0"><code>bloodstream serve &amp;
+
+bloodstream create agents
+bloodstream pub agents run.1.step "look up the invoice"
+bloodstream pub agents run.1.step "send the wrong email"
+
+# Go back to step 1 and try something else.
+bloodstream fork agents run.1.step run.2.step --at 1
+bloodstream pub agents run.2.step "ask a person first"
+bloodstream history agents run.2.step</code></pre>
+</section>
+
+<section class="numbers" aria-labelledby="numbers-title">
+<h2 id="numbers-title">Safe is the default, and it is fast</h2>
+{{numbers}}
+</section>
+
+<section class="limits" aria-labelledby="limits-title">
+<div><h2 id="limits-title">What it does not do</h2><p>Version 0.1 is tested hard and used by nobody yet. Start with data that you can lose.</p></div>
+<div>{{limits}}</div>
+</section>

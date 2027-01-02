@@ -16,6 +16,9 @@ Event streaming for agents in Blood: a server with one durable log per stream, a
 | `cli/` | commands, `bench`, `mcp` |
 | `clients/python/` | the Python client. It shares no code with the server on purpose: it checks the protocol |
 | `clients/typescript/` | the TypeScript client, with tests of its own |
+| `web/` | the engine of the server as a WebAssembly module, on a simulated disk |
+| `examples/board/` | the message board: the same code in the browser and against a server |
+| `site/` | the website, published by `.github/workflows/site.yml`. [site/README.md](site/README.md) has the commands |
 | `tests/` | `end_to_end.py`, `fuzz.py`, `soak.py` and `tls.py` against a real server process |
 | `deploy/` | systemd, container, HAProxy |
 

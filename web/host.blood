@@ -1,0 +1,46 @@
+/// What the engine needs from the world, for a module that has no world: the disk is memory, random
+/// bytes and log lines go through two imports, and time comes in as an argument.
+namespace bloodstream.web
+
+/// The two imports of the module.
+shareable extern service Host {
+    /// Fills `out` with random bytes and answers 0.
+    fn entropy(mut out: [u8]) -> i32 = "bw_host_entropy"
+    /// Takes one line of the server's log.
+    fn log(line: [u8]) = "bw_host_log"
+}
+
+priv layer HostRandom: std.sys.Random needs { Host } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.filled(n, 0u8)
+        if Host.entropy(mut out) != 0 { fail std.os.Errno { code: std.os.ENOTSUP } }
+        out
+    }
+}
+
+priv layer HostLog: std.sys.Stdio needs { Host } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { Host.log(bytes) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { Host.log(bytes) }
+    fn eprintln(s: str) { Host.log(std.bytes.of_str(s)) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// The disk of one machine: the handle of a `SimFs`, which outlives the machine's power cuts. It is the
+/// simulated disk of the crash tests. It knows which bytes were flushed, and a power cut takes the others.
+priv fn new_disk() -> u64 {
+    match std.hot.try_box_new(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 })) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+priv layer Drive(disk: u64): std.sim.Disk {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Option<Result<std.sim.SimOut, std.sys.IoError>> = std.hot.try_with_box_mut(disk) { mut m: std.sim.SimFs => try std.sim.sim_fs_run(mut m, op) }
+        let .Some(answer) = move got else { fail std.sys.io(.Invalid, "disk") }
+        answer?
+    }
+    // A machine cuts its power with `CutCrash`.
+    fn crash(_seed: u64) {}
+    fn crash_from(mut _t: std.Tape) {}
+    fn faults(_f: std.sim.SimFsFaults) {}
+    fn faults_from(mut _t: std.Tape, _max_eio_op: u64, _max_space: u64) {}
+}

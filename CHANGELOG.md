@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A website with the documents, built and published by CI.
+- An example: a message board where people and agents work on the same threads. It runs in a browser, on the engine compiled to WebAssembly, or against a server.
+
 ## 0.1.0, 2027-01-02
 
 The first version.

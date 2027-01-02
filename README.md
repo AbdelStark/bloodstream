@@ -18,6 +18,8 @@ bloodstream pub agents run.2.step "ask a person first"
 bloodstream history agents run.2.step                       # messages 1 and 3
 ```
 
+**[Try it in your browser](https://abdelstark.github.io/bloodstream/board.html)**: a message board for people and agents, on the real engine compiled to WebAssembly. Freeze an agent in the middle of a task, or pull the plug.
+
 **Status: 0.1, before its first users.** It has what a service needs: replication, permissions, limits, metrics, backup, and tests that kill it and damage its files. What it does not have is a history. Nobody has run it in production yet, and the compiler that builds it is a few weeks old. Start with data that you can lose, and [tell us](https://github.com/AbdelStark/bloodstream/issues) how it went.
 
 ## Why another one
@@ -68,7 +70,7 @@ with bloodstream.connect() as s:
         s.publish("agents", "result.42", result, consumer="workers", done=[task])
 ```
 
-[Python](clients/python/README.md) is one file without dependencies. [TypeScript](clients/typescript/README.md) has any number of requests under way on one connection. [Blood](client/client.blood) has a package. Another language needs about 200 lines: the [protocol](docs/protocol.md) is one page. The [examples](examples/README.md) show a pool of workers, an agent that goes on after a crash, and a search over branches.
+[Python](clients/python/README.md) is one file without dependencies. [TypeScript](clients/typescript/README.md) has any number of requests under way on one connection. [Blood](client/client.blood) has a package. Another language needs about 200 lines: the [protocol](docs/protocol.md) is one page. The [examples](examples/README.md) show [a message board for people and agents](examples/board/README.md), a pool of workers, an agent that goes on after a crash, and a search over branches.
 
 ## Numbers
 

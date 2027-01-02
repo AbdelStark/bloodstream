@@ -5,3 +5,6 @@ __pycache__/
 /bloodstream-data/
 /bloodstream
 /dist/
+/site/dist/
+/site/node_modules/
+/bloodstream.wasm

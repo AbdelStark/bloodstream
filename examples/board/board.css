@@ -1,0 +1,111 @@
+/* The board. Colours and fonts come from the variables of the page. Red marks the newest commit and nothing else. */
+.board { --line: color-mix(in srgb, var(--text) 20%, var(--ground)); --soft: color-mix(in srgb, var(--text) 68%, var(--ground)); --sheet: color-mix(in srgb, var(--text) 6%, var(--ground)); }
+.board h2 { font: 600 1rem/1.3 var(--font-display); letter-spacing: -.01em; margin: 0; }
+.board p, .board ul, .board ol { margin: 0; padding: 0; }
+.board ul, .board ol { list-style: none; }
+.board button { padding: .35rem .65rem; font-size: .8125rem; }
+.board button:disabled { opacity: .5; cursor: default; }
+.board button.main { background: var(--structure); border-color: var(--structure); color: var(--ground); padding: .55rem 1.2rem; }
+.board button.main:hover:not(:disabled) { background: var(--text); border-color: var(--text); }
+.board button.plain { border: 0; padding: 0; text-decoration: underline; text-decoration-color: var(--structure); text-underline-offset: .22em; }
+
+.board .tape { border-block: 1px solid var(--line); padding: .5rem var(--gutter) .8rem; }
+.board .strip { overflow: hidden; }
+.board .strip svg { display: block; max-width: none; }
+.board .line { stroke: var(--line); fill: none; }
+.board .arc { fill: none; stroke: var(--structure); stroke-width: 1; opacity: .28; }
+.board .arc.mine { opacity: 1; stroke-width: 1.75; }
+.board .arc.fork { stroke-dasharray: 4 3; opacity: 1; }
+.board .message { fill: var(--ground); stroke: var(--structure); stroke-width: 1.25; }
+.board .message.mine { fill: var(--structure); }
+.board .ask { fill: var(--ground); stroke: var(--soft); }
+.board .event { fill: var(--soft); }
+.board .commit { stroke: var(--soft); stroke-width: 2; fill: none; }
+.board .fresh { stroke: var(--live); }
+.board rect.fresh, .board circle.fresh { fill: var(--live); }
+.board .under { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .2rem 2rem; font: 400 .8125rem/1.5 var(--font-mono); }
+.board .status { color: var(--soft); }
+
+.board .columns { display: grid; grid-template-columns: 17rem minmax(0, 1fr) 19rem; max-width: 104rem; margin: 0 auto; }
+.board .columns > section { padding: 1.25rem var(--gutter) 3rem; min-width: 0; }
+.board .columns > .threads { padding-right: 1.25rem; }
+.board .columns > .team { padding-left: 1.25rem; }
+.board .thread { border-inline: 1px solid var(--line); }
+.board .head { display: flex; justify-content: space-between; align-items: center; min-height: 2.1rem; margin-bottom: .75rem; }
+.board .list li + li { border-top: 1px solid var(--line); }
+.board .pick { display: block; width: 100%; text-align: left; border: 0; padding: .7rem .6rem; margin: 0 -.6rem; width: calc(100% + 1.2rem); font: 500 .9375rem/1.35 var(--font-display); }
+.board .pick span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.board .pick small { display: block; color: var(--soft); font: 400 .75rem/1.6 var(--font-mono); }
+.board .pick[aria-current] { background: var(--sheet); color: var(--structure); }
+
+.board .thread > * { max-width: 46rem; margin-inline: auto; }
+.board .title { font-size: clamp(1.35rem, 1.1rem + .9vw, 1.9rem); font-weight: 700; font-stretch: 112%; letter-spacing: -.02em; line-height: 1.15; margin-bottom: 1.1rem; }
+.board .post { padding: .85rem 0; border-top: 1px solid var(--line); }
+.board .by { display: flex; align-items: baseline; gap: .8rem; font: 400 .75rem/1.5 var(--font-mono); color: var(--soft); }
+.board .by strong { color: var(--structure); font-weight: 600; font-size: .8125rem; }
+.board .by .seq::before { content: "no. "; }
+.board .by .fork { margin-left: auto; font-size: .75rem; padding: .35rem 0; }
+.board .text { margin-top: .2rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.board .text b { color: var(--structure); font-weight: 600; }
+.board .post.plan .text, .board .post.quote .text, .board .post.check .text { font-size: .9375rem; color: var(--soft); }
+.board .post.answer .text { font-size: 1.1875rem; line-height: 1.45; font-weight: 500; }
+.board .post.shared { opacity: .62; }
+.board blockquote { margin: .5rem 0 0; padding: .6rem .9rem; border: 0; background: var(--sheet); font-size: .9375rem; line-height: 1.5; }
+.board .answer blockquote { background: none; padding: .35rem 0 0; }
+.board blockquote a, .board blockquote cite { font: 400 .75rem/1.5 var(--font-mono); color: var(--soft); }
+.board .busy { min-height: 1.5rem; font: 400 .8125rem/1.5 var(--font-mono); color: var(--soft); }
+.board .composer { border-top: 1px solid var(--line); padding-top: 1rem; margin-top: .6rem; }
+.board .about { font-size: .9375rem; color: var(--soft); }
+.board .samples { display: grid; gap: .4rem; margin: .6rem 0; }
+.board .samples:empty { display: none; }
+.board .sample { text-align: left; }
+.board textarea { display: block; width: 100%; resize: vertical; font: 400 1rem/1.5 var(--font-display); color: inherit; background: var(--ground); border: 1px solid color-mix(in srgb, var(--text) 55%, var(--ground)); border-radius: 0; padding: .7rem .8rem; margin-top: .6rem; }
+.board .send { display: flex; gap: .6rem; align-items: center; margin-top: .6rem; }
+.board .send input { width: 9rem; }
+.board .chips { display: flex; flex-wrap: wrap; gap: .35rem; margin-right: auto; }
+.board .chip { border-color: var(--line); color: var(--structure); }
+.board .trouble { margin-top: .6rem; font-size: .9375rem; }
+
+.board .roster li { padding: .75rem 0; border-top: 1px solid var(--line); font-size: .875rem; line-height: 1.45; }
+.board .roster li:first-child { border-top: 0; padding-top: 0; }
+.board .who { display: flex; justify-content: space-between; align-items: center; }
+.board .who strong { color: var(--structure); font: 600 .875rem/1.5 var(--font-mono); }
+.board .roster p { color: var(--soft); }
+.board .roster .state { font: 400 .75rem/1.5 var(--font-mono); min-height: 2.25rem; margin-top: .25rem; }
+.board .roster .working .state { color: var(--text); }
+.board progress { display: block; width: 100%; height: 3px; border: 0; appearance: none; background: var(--line); }
+.board progress::-webkit-progress-bar { background: var(--line); }
+.board progress::-webkit-progress-value { background: var(--structure); }
+.board progress::-moz-progress-bar { background: var(--structure); }
+.board .frozen .who strong::after { content: " (frozen)"; font-weight: 400; }
+.board .power { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1.1rem; font-size: .875rem; line-height: 1.5; }
+.board .power p { margin-top: .4rem; color: var(--soft); }
+.board .power .result { color: var(--text); }
+.board .keys { display: flex; align-items: center; gap: 1.2rem; margin-top: .75rem; }
+.dark .board .columns, .dark .board .strip { opacity: .25; }
+@media (prefers-reduced-motion: no-preference) { .board .columns, .board .strip { transition: opacity .15s; } }
+
+@media (max-width: 75rem) {
+  .board .columns { grid-template-columns: minmax(0, 1fr) 18rem; }
+  .board .columns > .threads { grid-column: 1 / -1; border-bottom: 1px solid var(--line); padding: 1rem var(--gutter); }
+  .board .list { display: flex; overflow-x: auto; gap: .5rem; }
+  .board .list li, .board .list li + li { flex: 0 0 15rem; border: 1px solid var(--line); }
+  .board .pick { margin: 0; width: 100%; height: 100%; padding: .6rem .7rem; }
+  .board .thread { border-left: 0; }
+}
+@media (max-width: 48rem) {
+  .board .columns { display: flex; flex-direction: column; }
+  .board .columns > section { padding: 1rem var(--gutter) 1.25rem; border: 0; border-bottom: 1px solid var(--line); }
+  .board .columns > .team { order: -1; padding-left: var(--gutter); }
+  .board button { min-height: 2.6rem; }
+  .board button.plain { min-height: 2.2rem; }
+  .board .team .head { display: none; }
+  .board .roster { display: flex; overflow-x: auto; gap: .5rem; margin-right: calc(-1 * var(--gutter)); padding-right: var(--gutter); }
+  .board .roster li, .board .roster li:first-child { flex: 0 0 12.5rem; border: 1px solid var(--line); padding: .6rem .7rem; }
+  .board .roster p:not(.state) { display: none; }
+  .board .power { border: 0; margin-top: .25rem; padding-top: .5rem; }
+  .board .power h2, .board .power p:not(.result) { display: none; }
+  .board .send { flex-wrap: wrap; }
+  .board .chips { flex-basis: 100%; }
+  .board .send .main { margin-left: auto; }
+}

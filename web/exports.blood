@@ -1,0 +1,121 @@
+/// The exports. `h` is the machine, a time is in microseconds since 1970 (`wall`) or in
+/// milliseconds of a clock that never goes back (`mono`). Answers below 0 are failures.
+namespace bloodstream.web
+
+priv const OK: i32 = 0
+priv const FAILED: i32 = -1
+/// No such machine, or a call from inside another one.
+priv const NO_MACHINE: i32 = -2
+
+priv fn put_back(h: u64, move m: Machine) { let _ = std.hot.try_box_put<Machine>(h, move m) }
+
+/// A machine with the files of `image` on its disk, or with an empty one. 0 if `image` is not one.
+@export("bw_boot")
+pub fn bw_boot(image: [u8]) -> u64 {
+    let m = new_machine()
+    if !load(m, image) { return 0 }
+    match std.hot.try_box_new<Machine>(move m) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+/// Starts the server, or starts it again after a power cut.
+@export("bw_start")
+pub fn bw_start(h: u64, wall: u64) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    let good = false
+    provide { Host } { good = start(mut m, wall) }
+    put_back(h, move m)
+    if good { OK } else { FAILED }
+}
+
+/// Answers the slot of a new client.
+@export("bw_connect")
+pub fn bw_connect(h: u64) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    let slot = connect(mut m)
+    put_back(h, move m)
+    slot.to_i32()
+}
+
+@export("bw_hang_up")
+pub fn bw_hang_up(h: u64, slot: u32) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    hang_up(mut m, slot.to_u64())
+    put_back(h, move m)
+    OK
+}
+
+/// Hands over bytes from a client: requests in the protocol of the server, whole or in pieces.
+@export("bw_send")
+pub fn bw_send(h: u64, slot: u32, bytes: [u8], wall: u64, mono: u64) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    let good = false
+    provide { Host } { good = send(mut m, slot.to_u64(), bytes, bloodstream.server.Now { wall, mono }) }
+    put_back(h, move m)
+    if good { OK } else { FAILED }
+}
+
+/// Commits, then answers. The result is the time of `mono` at which the next round is due.
+@export("bw_round")
+pub fn bw_round(h: u64, wall: u64, mono: u64) -> u64 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return std.u64.MAX }
+    let next = std.u64.MAX
+    provide { Host } { next = round(mut m, bloodstream.server.Now { wall, mono }) }
+    put_back(h, move m)
+    next
+}
+
+/// Copies bytes for a client to `out` and answers how many. Below 0 if the server hung up.
+@export("bw_receive")
+pub fn bw_receive(h: u64, slot: u32, mut out: [u8]) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    let n = receive(mut m, slot.to_u64(), mut out)
+    put_back(h, move m)
+    match n { .Some(k) => k.to_i32(), .None => FAILED }
+}
+
+/// Lets the power fail at the `at`-th change of the disk.
+@export("bw_arm")
+pub fn bw_arm(h: u64, at: u32, before: bool) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    arm(m, at.to_u64(), before)
+    put_back(h, move m)
+    OK
+}
+
+/// 1 if the power failed. Then only `bw_power_cut` makes sense.
+@export("bw_is_cut")
+pub fn bw_is_cut(h: u64) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    let cut = is_cut(m)
+    put_back(h, move m)
+    if cut { 1 } else { 0 }
+}
+
+/// Takes the memory and what was not flushed. `bw_start` brings the server back.
+@export("bw_power_cut")
+pub fn bw_power_cut(h: u64, seed: u64) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    power_cut(mut m, seed)
+    put_back(h, move m)
+    OK
+}
+
+/// Packs the flushed files and answers the size of the image. `bw_image_read` copies it.
+@export("bw_image")
+pub fn bw_image(h: u64) -> u64 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return 0 }
+    let n = save(mut m)
+    put_back(h, move m)
+    n
+}
+
+/// Fills `out` with the image from byte `at` on.
+@export("bw_image_read")
+pub fn bw_image_read(h: u64, at: u64, mut out: [u8]) -> i32 {
+    let .Some(m) = std.hot.try_box_take<Machine>(h) else { return NO_MACHINE }
+    let have = m.image.len()
+    let n = if at >= have { 0 } else { std.num.min(out.len(), have - at) }
+    for i in 0..n { out[i] = m.image.byte(at + i) }
+    put_back(h, move m)
+    n.to_i32()
+}
