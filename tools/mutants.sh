@@ -31,14 +31,15 @@ rule() { # name, text to replace, replacement, seeds
 }
 
 # The unchanged code must pass, or a catch means nothing.
-mutant unchanged server/stream.blood 'if wait { sync_file(s.active)? }' 'if wait { sync_file(s.active)? }'
-mutant no-flush server/stream.blood 'if wait { sync_file(s.active)? }' ''
+mutant unchanged server/stream.blood 'if s.must_wait() { sync_file(s.active)? }' 'if s.must_wait() { sync_file(s.active)? }'
+mutant no-flush server/stream.blood 'if s.must_wait() { sync_file(s.active)? }' 'if false { sync_file(s.active)? }'
 mutant split-batches server/stream.blood 'if !r.more() {' 'if true {'
 mutant no-checksum server/stream.blood 'if !r.intact(b) { break }' ''
 mutant roll-without-flush server/stream.blood 'sync_file(s.active)?
         write_index(mut s)' 'write_index(mut s)'
-mutant copy-without-flush server/copy.blood 'write_file(s.active, piece.addr - piece.base, b)?
-            sync_file(s.active)?' 'write_file(s.active, piece.addr - piece.base, b)?'
+mutant copy-without-flush server/copy.blood '{ s.unsynced = true; s.landing = true }' '{ note_flushed(mut s) }'
+mutant answer-before-flush server/engine.blood 'let results = sync_files(files)' 'let results: Vec<Option<std.sys.IoError>> = [.None for _f in files]' 1200
+mutant land-without-flush server/engine.blood 'let landed_all = sync_files(files)' 'let landed_all: Vec<Option<std.sys.IoError>> = [.None for _f in files]' 1200
 mutant ship-before-flush server/stream.blood 's.sync == .Never { s.tail_addr }' 'true { s.tail_addr }'
 mutant take-unchecked server/copy.blood 'if !r.intact(b) { fail Damaged { what: "the copy of segment $base is damaged" } }' ''
 mutant no-watermark server/stream.blood 'if base + good < safe {' 'if false {'

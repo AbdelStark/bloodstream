@@ -77,6 +77,8 @@ class World:
         self.wrong = []
         self.finished = set()
         self.pauses = []
+        # Members that are stopped or whose disk fails, and since when the cluster could go on.
+        self.sick, self.fine_since, self.slow = set(), time.monotonic(), 0.0
 
     def client(self, timeout=1.0):
         return bs.connect([f"127.0.0.1:{p}" for p in self.ports], timeout=timeout)
@@ -93,6 +95,8 @@ class World:
                 n += 1
                 now = time.monotonic()
                 self.pauses.append(now - last)
+                if self.fine_since:
+                    self.slow = max(self.slow, now - max(last, self.fine_since))
                 last = now
             except (bs.Lost, bs.Refused, OSError):
                 if c:
@@ -145,10 +149,18 @@ class World:
         except (bs.Lost, bs.Refused, OSError):
             return False
 
+    def look(self):
+        """Notes since when some member reaches a majority, itself included, without a break."""
+        n = len(self.servers)
+        ok = [self.up(i) and i not in self.sick for i in range(n)]
+        fine = any(ok[i] and 2 * sum(ok[j] and (i == j or self.roads[i][j].open) for j in range(n)) > n for i in range(n))
+        self.fine_since = (self.fine_since or time.monotonic()) if fine else None
+
     def cut(self, i, j, on):
         self.roads[i][j].open = self.roads[j][i].open = on
 
     def heal(self):
+        self.sick.clear()
         for row in self.roads:
             for r in row:
                 r.open = True
@@ -169,8 +181,11 @@ def trouble(rng, w, count):
         s.stop(signal.SIGKILL if kind == "kill" else signal.SIGTERM)
     elif kind == "pause":
         s.process.send_signal(signal.SIGSTOP)
+        w.sick.add(i)
+        w.look()
         time.sleep(rng.random() * 2)
         s.process.send_signal(signal.SIGCONT)
+        w.sick.discard(i)
     elif kind == "cut":
         w.cut(i, rng.choice([j for j in range(n) if j != i]), False)
     elif kind == "alone":
@@ -180,6 +195,7 @@ def trouble(rng, w, count):
     elif kind == "disk" and hasattr(resource, "prlimit"):
         # Every write beyond the first kilobytes of a file fails.
         resource.prlimit(s.process.pid, resource.RLIMIT_FSIZE, (4096, resource.RLIM_INFINITY))
+        w.sick.add(i)
     elif kind == "wipe":
         # One empty disk at a time, or the cluster could not know what it has lost.
         if not all(w.is_well(j) for j in range(n) if j != i):
@@ -209,14 +225,18 @@ def main():
         end = time.monotonic() + SECONDS
         while time.monotonic() < end:
             trouble(rng, w, count)
+            w.look()
             time.sleep(rng.random() * 1.5)
             if rng.randrange(3) == 0:
                 w.heal()
+            w.look()
             for i, s in enumerate(w.servers):
                 if not w.up(i) and rng.randrange(2):
                     # Only a kill, an order to stop, or a disk error may end a server.
                     assert s.process.returncode in (0, 1, -signal.SIGKILL), (i, s.process.returncode, s.log[-20:])
                     s.start()
+                    w.sick.discard(i)
+                    w.look()
         w.heal()
         for i, s in enumerate(w.servers):
             if not w.up(i):
@@ -241,6 +261,8 @@ def main():
                     c.done("a", "w", *got)
                 return not got and not c.info("a")["streams"][0]["consumers"][0]["pending"]
             until(rest, "the last tasks")
+        # Without a majority nobody can publish. With one the cluster must find itself soon.
+        assert w.slow < 15, f"no message for {w.slow:.1f} s while a majority could go on"
         log = max(ends, key=len)
         for e in ends:
             assert all(log[k] == v for k, v in e.items()), "two members disagree"
@@ -255,7 +277,7 @@ def main():
             s.stop()
             check = subprocess.run([PROGRAM, "verify", "--dir", s.dir.name], capture_output=True, text=True)
             assert check.returncode == 0, check.stdout
-        print(f"ok    {len(w.servers)} members, {len(w.told)} messages confirmed, {len(w.seen)} seen by readers, {len(w.finished)} tasks done, longest pause {max(w.pauses):.1f} s")
+        print(f"ok    {len(w.servers)} members, {len(w.told)} messages confirmed, {len(w.seen)} seen by readers, {len(w.finished)} tasks done, longest pause {max(w.pauses):.1f} s, and {w.slow:.1f} s while a majority could go on")
         print("      " + ", ".join(f"{k} {v}" for k, v in sorted(count.items())))
         return 0
     except BaseException:

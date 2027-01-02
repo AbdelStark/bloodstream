@@ -20,15 +20,16 @@ grep -q "bloodstream:$plain}" deploy/compose/compose.yaml || { echo "deploy/comp
 toolchain=$(python3 -c 'import os, shutil; print(os.path.dirname(os.path.realpath(shutil.which("blood"))))')
 case "$(uname -s)-$(uname -m)" in
   # Static, so that it runs on every distribution and in an empty container.
-  Linux-x86_64) target=x86_64-unknown-linux-musl; export BLOOD_CPU=generic ;;
-  Darwin-arm64) target=aarch64-apple-darwin ;;
+  # Link time optimization needs LLD there.
+  Linux-x86_64) target=x86_64-unknown-linux-musl; lto='--lto thin'; export BLOOD_CPU=generic ;;
+  Darwin-arm64) target=aarch64-apple-darwin; lto= ;;
   *) echo "no release for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 
 name=bloodstream-$version-$target
 rm -rf "dist/$name"
 mkdir -p "dist/$name/third-party"
-blood build bloodstream.cli.main --release --target "$target" -o "dist/$name/bloodstream"
+blood build bloodstream.cli.main --release $lto --target "$target" -o "dist/$name/bloodstream"
 cp -R LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md deploy "dist/$name"
 # The binary contains the Blood runtime and standard library, with Unicode data.
 cp "$toolchain/LICENSE" "$toolchain/THIRD-PARTY-NOTICES.md" "$toolchain/UNICODE-LICENSE.txt" "dist/$name/third-party"

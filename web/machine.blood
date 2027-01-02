@@ -126,7 +126,7 @@ priv fn send(mut m: Machine, slot: u64, bytes: [u8], now: bloodstream.server.Now
 priv fn round(mut m: Machine, now: bloodstream.server.Now) -> u64 needs { Host } {
     let next = std.u64.MAX
     provide { Drive(m.disk), HostRandom, HostLog } {
-        provide { std.sys.SimFs } {
+        provide { std.sys.SimFs, std.tasks.Tasks.Deterministic } {
             let .Some(e) = move std.mem.take(mut m.engine) else { return next }
             e.set_time(now)
             if now.mono >= m.tidy_at {

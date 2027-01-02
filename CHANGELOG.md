@@ -7,6 +7,7 @@
 - `backup` with several addresses finds the primary.
 - Deployment as code: a Helm chart, a Terraform module for AWS, and a cluster for Docker Compose. Alerts for Prometheus, runbooks for them, and a Grafana dashboard. The chart is published with each release, and the container image has a build attestation.
 - Metrics `max_bytes` and `max_connections`, and more steps in `round_seconds`. The log names the token when a request is refused for lack of permission.
+- Streams that are written in the same round are flushed at the same time, on a primary and on the other members. With many busy streams that is a multiple of the speed.
 - Protocol: the requests `VOTE`, `BEAT` and `COPY`, and an optional last byte in `TOPICS`. Nothing changes for clients. Data of 0.1 opens as it is. Data of a cluster cannot be opened by 0.1.
 - A website with the documents, built and published by CI.
 - An example: a message board where people and agents work on the same threads. It runs in a browser, on the engine compiled to WebAssembly, or against a server.

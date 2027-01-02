@@ -109,7 +109,7 @@ priv fn carry(mut w: World, mut t: std.Tape, from: u64, a: u64, to: u64, b: u64)
 }
 
 /// One round of every server, and 5 milliseconds.
-priv fn tick_all(mut w: World, mut t: std.Tape) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Damaged } {
+priv fn tick_all(mut w: World, mut t: std.Tape) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Damaged } {
     w.mono += 5
     let n = w.nodes.len()
     for i in 0..n {
@@ -251,7 +251,7 @@ priv fn others_are_well(w: World, who: u64) -> bool {
 }
 
 /// Ends all trouble, waits until the cluster is whole, and compares it with what clients were told.
-priv fn judge(mut w: World, mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Damaged } {
+priv fn judge(mut w: World, mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Damaged } {
     w.cuts.clear()
     w.slow.clear()
     for i in 0..w.nodes.len() { w.nodes[i].frozen = false; if w.nodes[i].engine is .None { boot(mut w, i)? } }
@@ -295,7 +295,7 @@ priv fn new_world(n: u64) -> World {
 }
 
 /// Up to `most` rounds with clients at work, and servers that are started again if `mend` allows it.
-priv fn clients_work(mut w: World, mut t: std.Tape, most: u64, mend: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Damaged } {
+priv fn clients_work(mut w: World, mut t: std.Tape, most: u64, mend: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Damaged } {
     let n = w.nodes.len()
     for _step in 0..t.pick(most) + 1 {
         let some = std.num.max(w.names, 1)
@@ -311,7 +311,7 @@ priv fn clients_work(mut w: World, mut t: std.Tape, most: u64, mend: bool) needs
 }
 
 /// Runs until there is a primary, but not for ever.
-priv fn until_led(mut w: World, mut t: std.Tape) -> Option<u64> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Damaged } {
+priv fn until_led(mut w: World, mut t: std.Tape) -> Option<u64> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Damaged } {
     for _step in 0u64..400 {
         if primary_of(w) is .Some(p) { return .Some(p) }
         tick_all(mut w, mut t)?
@@ -347,7 +347,7 @@ priv fn damage(mut w: World, i: u64) needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 /// The life of one cluster. Answers what went wrong, or "".
-priv fn cluster_life(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sim.Disk } fails { std.sys.IoError, Damaged } {
+priv fn cluster_life(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sim.Disk, std.tasks.Tasks } fails { std.sys.IoError, Damaged } {
     let n = if t.pick(4) == 0 { 5u64 } else { 3u64 }
     let w = new_world(n)
     for i in 0..n { boot(mut w, i)? }
@@ -445,7 +445,7 @@ priv fn cluster_life(mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random,
 }
 
 test "a cluster never loses what it confirmed: crashes, power cuts, cut nets, pauses, lost and damaged disks" (seed: u64, mut t: std.Tape) {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Stdio.Null } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
         let verdict = cluster_life(mut t) catch {
             Damaged { what } => what,
             std.sys.IoError { path, kind } => "$path: ${kind.message()}",
@@ -455,7 +455,7 @@ test "a cluster never loses what it confirmed: crashes, power cuts, cut nets, pa
 }
 
 test "a copy of a stream confirms nothing before the roster lists the stream" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Stdio.Null } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
         let e = open_engine(Setup { dir: "/d" }, NOW)?
         add_topic(mut e, create_shared("/d/streams/a", "a", bloodstream.StreamConfig {}, .Always, Now { wall: NOW, mono: 0 })?)
         e.topics[0].stream.gate(true)

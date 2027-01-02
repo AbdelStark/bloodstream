@@ -49,3 +49,25 @@ priv fn file_size(raw: i32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError 
     let _ = std.os.into_raw(move fd)
     n?
 }
+
+/// Flushes at the same time at most. Each one waits in a thread of its own.
+priv const TOGETHER: u64 = 16
+
+/// `sync_file` for many files at the same time. Answers the failure of each, if it has one.
+priv fn sync_files(files: Vec<i32>) -> Vec<Option<std.sys.IoError>> needs { std.sys.Fs, std.tasks.Tasks } {
+    if files.len() <= 1 { return [sync_one(f) for f in files] }
+    let n = std.num.min(files.len(), TOGETHER)
+    let shares: Vec<u64> = [k for k in 0..n]
+    let parts: Vec<Vec<Option<std.sys.IoError>>> = std.tasks.par_map(shares, |k: u64| {
+        let out: Vec<Option<std.sys.IoError>> = []
+        let i = k
+        while i < files.len() { out.push(sync_one(files[i])); i += n }
+        out
+    })
+    [parts[i % n][i / n].clone() for i in 0..files.len()]
+}
+
+priv fn sync_one(raw: i32) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    let done = try sync_file(raw)
+    if done is .Err(e) { .Some(e) } else { .None }
+}

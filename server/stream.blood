@@ -81,6 +81,8 @@ pub struct Stream {
     pub sync: Sync
     /// Bytes were written that the disk has not confirmed.
     pub unsynced: bool
+    /// A piece of a copy was written and not flushed yet. Nobody may hear of it before that.
+    priv landing: bool
     /// The tail holds something that must be on the disk before it is shown.
     pub must_sync: bool
     /// The terms of a cluster that wrote this log, oldest first. What came before the first one has term 0.
@@ -186,7 +188,7 @@ pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
         subjects: std.SecureMap.new()?, ids: std.SecureMap.new()?, ids_before: std.SecureMap.new()?, ids_since: now,
         consumers: Map.new(), places: Map.new(),
         next_lease: now, seen: Place { seq: 0, addr: 0 }, gated: false, waiting: [], flushed: 0, mark: -1, marked: 0, uid, torn: 0,
-        unsynced: false, must_sync: false, terms: [], failed: false, scratch: std.bytes.Bytes.new(),
+        unsynced: false, landing: false, must_sync: false, terms: [], failed: false, scratch: std.bytes.Bytes.new(),
     }
     let safe = flushed_before(dir)?
     for i in 0..bases.len() {
@@ -438,18 +440,37 @@ priv fn log_event(mut s: Stream, name: str, move e: bloodstream.Event, more: boo
 /// Writes the tail to the file, waits for the disk if this stream does, and shows the new records
 /// to readers. After a failure the stream stays closed.
 pub fn Stream.commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if s.failed { fail std.sys.io(.Invalid, s.dir) }
-    if s.tail.len() == 0 { return }
-    let i = s.segments.len() - 1
-    let wait = s.sync == .Always && (s.must_sync || s.gated)
-    let done = try {
-        write_file(s.active, s.tail_addr - s.segments[i].base, s.tail)?
-        if wait { sync_file(s.active)? }
-    }
+    s.begin_commit()?
+    let done = try { if s.must_wait() { sync_file(s.active)? } }
     if done is .Err(e) {
         s.failed = true
         fail e
     }
+    s.end_commit()?
+}
+
+/// The first part of `commit`: writes the tail to the file. If `must_wait` then, the file must be
+/// flushed before `end_commit`, and nothing may be added in between. So the files of many streams can
+/// be flushed at the same time.
+pub fn Stream.begin_commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.failed { fail std.sys.io(.Invalid, s.dir) }
+    if s.tail.len() == 0 { return }
+    let i = s.segments.len() - 1
+    let done = try { write_file(s.active, s.tail_addr - s.segments[i].base, s.tail)? }
+    if done is .Err(e) {
+        s.failed = true
+        fail e
+    }
+}
+
+/// Whether what is being committed needs a flush.
+pub fn Stream.must_wait(s: Stream) -> bool { s.tail.len() != 0 && s.sync == .Always && (s.must_sync || s.gated) }
+
+/// The last part of `commit`, once the file was flushed if it must be.
+pub fn Stream.end_commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.tail.len() == 0 { return }
+    let i = s.segments.len() - 1
+    let wait = s.must_wait()
     s.segments[i].len += s.tail.len()
     s.tail_addr += s.tail.len()
     s.tail.clear()
@@ -507,6 +528,14 @@ pub fn Stream.flush(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError 
         fail e
     }
     s.unsynced = false
+    s.landing = false
+    note_flushed(mut s)
+}
+
+/// The file was flushed by somebody else.
+priv fn landed(mut s: Stream) needs { std.sys.Fs } {
+    s.unsynced = false
+    s.landing = false
     note_flushed(mut s)
 }
 
