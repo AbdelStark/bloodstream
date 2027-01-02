@@ -1,6 +1,7 @@
 """A real server as a child process, for the tests."""
 
 import os
+import random
 import resource
 import signal
 import socket
@@ -95,10 +96,17 @@ def follower_of(s, *args, **more):
 
 
 def free_ports(n):
-    socks = [socket.create_server(("127.0.0.1", 0)) for _ in range(n)]
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
+    """Ports below those that the system gives to outgoing connections, which could take one while
+    its server is down."""
+    ports = []
+    while len(ports) < n:
+        port = random.randrange(20_000, 32_000)
+        try:
+            socket.create_server(("127.0.0.1", port)).close()
+        except OSError:
+            continue
+        if port not in ports:
+            ports.append(port)
     return ports
 
 

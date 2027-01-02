@@ -216,7 +216,7 @@ priv fn is_local(a: std.sys.SocketAddr) -> bool {
 }
 
 priv fn run(mut l: Loop, mut e: Engine, o: Options, names: Names, listener: i32, web: i32, signals: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)

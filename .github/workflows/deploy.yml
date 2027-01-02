@@ -67,7 +67,7 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends musl-dev
+          sudo apt-get install -qy --no-install-recommends musl-dev lld
       - run: tools/release.sh "$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

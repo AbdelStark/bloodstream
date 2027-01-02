@@ -48,7 +48,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends musl-dev
+          sudo apt-get install -qy --no-install-recommends musl-dev lld
       - run: tools/release.sh "${VERSION#v}"
       - if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

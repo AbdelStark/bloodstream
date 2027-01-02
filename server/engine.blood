@@ -564,7 +564,8 @@ priv fn park(mut t: Topic, mut c: Conn, slot: u64, corr: u32, until: u64, move w
 
 /// Commits what the round wrote and answers the requests that can be answered now. Answers the
 /// monotonic time in milliseconds at which there is more to do, `now.mono` for at once.
-pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    land(mut e, mut conns)
     let next = steer(mut e, mut conns, now)
     for w in move std.mem.take(mut e.orphans) {
         if !is_there(conns, w) { continue }
@@ -575,18 +576,22 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
     let relieved = false
     for c in mut conns { if c.choked && c.out.len() == 0 { c.choked = false; relieved = true } }
     if relieved { for t in mut e.topics { if t.waiters.len() > 0 { t.stir = true } } }
+    let due: Vec<u64> = []
     for i in 0..e.topics.len() {
-        if !e.topics[i].stir && e.topics[i].wake > now.mono {
-            next = std.num.min(next, e.topics[i].wake)
-            continue
-        }
-        commit_topic(mut e.topics[i], mut conns)
+        if e.topics[i].stir || e.topics[i].wake <= now.mono { due.push(i) } else { next = std.num.min(next, e.topics[i].wake) }
+    }
+    commit_topics(mut e.topics, due, mut conns)
+    let ends: Vec<u64> = []
+    for i in due {
         let n = answer(mut e.topics[i], mut conns, now, e.cluster is .Some(_))
         e.stats.delivered += n
-        // Leases that were handed out, and dead letters.
-        let end = e.topics[i].stream.local_end()
-        commit_topic(mut e.topics[i], mut conns)
-        if e.topics[i].stream.local_end() != end {
+        ends.push(e.topics[i].stream.local_end())
+    }
+    // Leases that were handed out, and dead letters.
+    commit_topics(mut e.topics, due, mut conns)
+    for k in 0..due.len() {
+        let i = due[k]
+        if e.topics[i].stream.local_end() != ends[k] {
             // Followers that were looked at before have something to get after all.
             for w in e.topics[i].waiters { if w.want is .Ship { .. } || w.want is .Copy { .. } { e.topics[i].stir = true; e.topics[i].wake = now.mono } }
         }
@@ -594,6 +599,25 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
     }
     for c in mut conns { release(mut c, e.topics) }
     next
+}
+
+/// Flushes the copies that arrived in this round, all at the same time. The next request of a follower
+/// says what it has, so if a flush fails nothing that waits to be sent may leave.
+priv fn land(mut e: Engine, mut conns: Vec<Conn>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let files: Vec<i32> = []
+    let owners: Vec<u64> = []
+    for i in 0..e.topics.len() {
+        if e.topics[i].stream.landing && !e.topics[i].stream.failed { files.push(e.topics[i].stream.active); owners.push(i) }
+    }
+    let landed_all = sync_files(files)
+    for k in 0..owners.len() {
+        if landed_all[k] is .Some(err) {
+            fail_topic(mut e.topics[owners[k]], mut conns, err)
+            for c in mut conns { c.broken = true }
+            continue
+        }
+        landed(mut e.topics[owners[k]].stream)
+    }
 }
 
 /// Decides how much of `c.out` may be sent.
@@ -620,12 +644,35 @@ priv fn is_met(h: Hold, topics: Vec<Topic>) -> bool {
     true
 }
 
-priv fn commit_topic(mut t: Topic, mut conns: Vec<Conn>) needs { std.sys.Fs, std.sys.Stdio } {
-    if !t.stream.failed {
-        let done = try t.stream.commit()
-        let .Err(err) = done else { return }
-        let _ = storage("stream ${t.stream.name}: ${err.path}: ${err.kind.message()}; closed until restart")
+/// Commits the topics at `due`. All files are written first and then flushed at the same time, so that
+/// a round with many streams does not wait for one flush after the other.
+priv fn commit_topics(mut topics: Vec<Topic>, due: Vec<u64>, mut conns: Vec<Conn>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let files: Vec<i32> = []
+    let owners: Vec<u64> = []
+    for i in due {
+        if topics[i].stream.failed { shut_topic(mut topics[i], mut conns); continue }
+        let done = try topics[i].stream.begin_commit()
+        if done is .Err(err) { fail_topic(mut topics[i], mut conns, err); continue }
+        if topics[i].stream.must_wait() { files.push(topics[i].stream.active); owners.push(i) }
     }
+    let results = sync_files(files)
+    for k in 0..owners.len() {
+        if results[k] is .Some(err) { fail_topic(mut topics[owners[k]], mut conns, err) }
+    }
+    for i in due {
+        if topics[i].stream.failed { continue }
+        let done = try topics[i].stream.end_commit()
+        if done is .Err(err) { fail_topic(mut topics[i], mut conns, err) }
+    }
+}
+
+priv fn fail_topic(mut t: Topic, mut conns: Vec<Conn>, err: std.sys.IoError) needs { std.sys.Stdio } {
+    t.stream.failed = true
+    let _ = storage("stream ${t.stream.name}: ${err.path}: ${err.kind.message()}; closed until restart")
+    shut_topic(mut t, mut conns)
+}
+
+priv fn shut_topic(mut t: Topic, mut conns: Vec<Conn>) {
     if t.stream.failed {
         // The outcome of these requests is unknown, and a lost connection says just that.
         for c in mut conns { if c.wrote.contains(t.id) { c.broken = true } }
