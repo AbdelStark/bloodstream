@@ -49,8 +49,8 @@ jobs:
         run: python3 tests/chaos.py ./bloodstream 60
       - if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends haproxy
+          sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
+          sudo apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends haproxy
           python3 tests/tls.py ./bloodstream
 
   typescript:
