@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the container image from a release archive.
-# Usage: tools/image.sh dist/bloodstream-0.1.0-x86_64-unknown-linux-musl.tar.gz bloodstream:0.1.0
+# Usage: tools/image.sh dist/bloodstream-0.1.1-x86_64-unknown-linux-musl.tar.gz bloodstream:0.1.1
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)

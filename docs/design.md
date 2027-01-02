@@ -38,6 +38,8 @@ A queue is a fold over its events: `Create`, `Deliver`, `Settle`, `Release`, `Ex
 
 A batch is marked record by record: all but the last one say that more follows. On start the server reads the active segment, checks every checksum, and keeps everything up to the last complete batch. Whatever follows is the end of a write that was never acknowledged. It is moved to a `.torn` file next to the log and not thrown away.
 
+Damage can look the same as a write that was cut off. So the server notes in a small file, `flushed`, how far the log was flushed, after every flush. The note is not flushed itself. After a loss of power it may be an older one, and that is still true. If the log ends before the address in the note, the server refuses to open the stream. What remains open is damage to the commits of the last seconds before a loss of power.
+
 A finished segment was flushed before the next one appeared, so damage there is not a torn write. The server refuses to open the stream and says where the damage is.
 
 Each finished segment has a small index file. It is a cache: if it is missing or wrong, the segment is read instead.

@@ -19,7 +19,7 @@ if text.count(old) != 1:
     sys.exit(f"{path}: expected the text once: {old}")
 open(path, "w").write(text.replace(old, new))
 PY
-  (cd "$dir" && blood test --db "$dir/.db" server -k cut -k copy --engine native --shrink-probes 0 >log 2>&1
+  (cd "$dir" && blood test --db "$dir/.db" server -k cut -k copy -k damage --engine native --shrink-probes 0 >log 2>&1
     blood test --db "$dir/.db" server -k cut -k copy --engine native --seeds 60 --shrink-probes 0 >>log 2>&1) &
 }
 
@@ -34,6 +34,7 @@ mutant copy-without-flush server/copy.blood 'write_file(s.active, piece.addr - p
             sync_file(s.active)?' 'write_file(s.active, piece.addr - piece.base, b)?'
 mutant ship-before-flush server/stream.blood 's.sync == .Never { s.tail_addr }' 'true { s.tail_addr }'
 mutant take-unchecked server/copy.blood 'if !r.intact(b) { fail Damaged { what: "the copy of segment $base is damaged" } }' ''
+mutant no-watermark server/stream.blood 'if base + good < safe {' 'if false {'
 wait
 for dir in "$work"/*/; do
   name=$(basename "$dir")

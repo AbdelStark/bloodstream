@@ -70,6 +70,8 @@ pub struct Stream {
     priv waiting: Vec<Place>
     /// Everything below this address survives a loss of power.
     pub flushed: u64
+    /// The file `flushed`, which says the same after a restart.
+    priv mark: i32
     /// Tells this stream from an earlier one of the same name.
     pub uid: str
     /// Bytes that `open_stream` cut off the end, kept in a `.torn` file.
@@ -124,6 +126,31 @@ pub fn delete_stream(move s: Stream) needs { std.sys.Fs } fails { std.sys.IoErro
     std.sys.Fs.remove_tree(dir)?
 }
 
+/// The name of the file that says how much of the log was flushed.
+pub const FLUSHED: str = "flushed"
+
+/// Everything up to the end was flushed. The note itself is not: after a loss of power it can be an
+/// older one, which is just as true.
+priv fn note_flushed(mut s: Stream) needs { std.sys.Fs } {
+    s.flushed = s.tail_addr
+    write_file(s.mark, 0, flushed_note(s.flushed)) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn flushed_note(addr: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(addr)
+    b.push_u32_le(std.hash.crc32(b))
+    b
+}
+
+/// The end of what was surely flushed in the stream at `dir`, or 0 if nothing says so.
+pub fn flushed_before(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$dir/$FLUSHED")? { return 0 }
+    let b = std.sys.Fs.read("$dir/$FLUSHED")?
+    if b.len() != 12 || std.bytes.load_u32_le(b, 8) != std.hash.crc32(b[0..8]) { return 0 }
+    std.bytes.load_u64_le(b, 0)
+}
+
 /// Opens the stream in `dir` and rebuilds its state. `now` is the wall clock in microseconds.
 pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged }
@@ -145,24 +172,27 @@ pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
         tail: std.bytes.Bytes.new(), tail_addr: 0, next_seq: 1, time: 0,
         subjects: std.SecureMap.new()?, ids: std.SecureMap.new()?, ids_before: std.SecureMap.new()?, ids_since: now,
         consumers: Map.new(), places: Map.new(),
-        next_lease: now, seen: Place { seq: 0, addr: 0 }, gated: false, waiting: [], flushed: 0, uid, torn: 0,
+        next_lease: now, seen: Place { seq: 0, addr: 0 }, gated: false, waiting: [], flushed: 0, mark: -1, uid, torn: 0,
         unsynced: false, must_sync: false, failed: false, scratch: std.bytes.Bytes.new(),
     }
+    let safe = flushed_before(dir)?
     for i in 0..bases.len() {
         let last = i + 1 == bases.len()
         let end: u64 = if last { 0 } else { bases[i + 1] }
-        load_segment(mut s, bases[i], end, now)?
+        load_segment(mut s, bases[i], end, safe, now)?
     }
     s.tail_addr = s.segments[s.segments.len() - 1].end()
     s.seen = Place { seq: s.next_seq - 1, addr: s.tail_addr }
     // The server may have died between a write and its flush.
     sync_file(s.active)?
-    s.flushed = s.tail_addr
+    s.mark = open_file("$dir/$FLUSHED", .ReadWriteCreate)?
+    note_flushed(mut s)
     s
 }
 
 /// Loads the segment at `base`. `end` is where the next one starts, or 0 for the last one.
-priv fn load_segment(mut s: Stream, base: u64, end: u64, now: u64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+/// Everything below `safe` was flushed, so if the log ends before that, it is damaged and not torn.
+priv fn load_segment(mut s: Stream, base: u64, end: u64, safe: u64, now: u64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
     let path = segment_path(s.dir, base, "seg")
     let fd = open_file(path, .ReadWrite)?
     errdefer close_file(fd)
@@ -181,6 +211,9 @@ priv fn load_segment(mut s: Stream, base: u64, end: u64, now: u64) needs { std.s
     if end == 0 {
         s.segments.push(move seg)
         let good = scan(mut s, fd, size, true, now)?
+        if base + good < safe {
+            fail Damaged { what: "$path: damaged at byte $good. What follows was stored once, up to address $safe. Nothing was changed" }
+        }
         if good < size {
             // Cut off in the middle of a commit that nobody was told about. Keep the bytes aside.
             let torn = std.bytes.Bytes.new()
@@ -408,7 +441,7 @@ pub fn Stream.commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError
     if s.tail.cap() > 33_554_432 { s.tail = std.bytes.Bytes.new() }
     s.must_sync = false
     s.unsynced = !wait
-    if wait { s.flushed = s.tail_addr }
+    if wait { note_flushed(mut s) }
     show(mut s)
     if s.segments[i].len >= s.config.segment_bytes { roll(mut s)? }
 }
@@ -459,7 +492,7 @@ pub fn Stream.flush(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError 
         fail e
     }
     s.unsynced = false
-    s.flushed = s.tail_addr
+    note_flushed(mut s)
 }
 
 /// Finishes the active segment and starts the next one. The new file appears under its name with
@@ -487,7 +520,7 @@ priv fn roll(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
         seg.marks.push(Mark { addr: base + SEGMENT_HEADER, seq: s.next_seq, time: s.time })
         s.segments.push(move seg)
         s.tail_addr = base + b.len()
-        s.flushed = s.tail_addr
+        note_flushed(mut s)
         show(mut s)
         s.unsynced = false
     }
@@ -531,6 +564,7 @@ pub fn Stream.retain(mut s: Stream) -> u64 needs { std.sys.Fs } fails { std.sys.
 pub fn Stream.close(move s: Stream) needs { std.sys.Fs } {
     for r in s.readers { close_file(r.fd) }
     if s.active >= 0 { close_file(s.active) }
+    if s.mark >= 0 { close_file(s.mark) }
 }
 
 /// The index of the segment that holds `addr`.

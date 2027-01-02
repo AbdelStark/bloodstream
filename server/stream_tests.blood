@@ -343,6 +343,38 @@ test "damage in a finished segment is reported, not skipped" {
     }
 }
 
+test "damage in the last segment is not taken for a torn write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(.{})?
+        for i in 1u64..6 {
+            let _ = put(mut s, [Out { subject: "a", payload: "p$i" }])?
+            s.commit()?
+        }
+        s.close()
+        let path = segment_path("/d/s", 0, "seg")
+        let whole = std.sys.Fs.read(path)?
+        // One bit anywhere, or a file that is too short: nothing may be dropped without a word.
+        for at in [SEGMENT_HEADER + 10, whole.len() / 2, whole.len() - 1] {
+            let b = whole.clone()
+            b[at] = b[at] ^ 4
+            std.sys.Fs.write(path, b)?
+            let why = try { open_stream("/d/s", "s", .Always, NOW)?.close(); "" } catch { Damaged { what } => what, std.sys.IoError { path, .. } => path }
+            assert why.contains("was stored once")
+            assert verify_stream("/d/s", "s")?.problems.len() == 1
+        }
+        std.sys.Fs.write(path, whole[0..whole.len() - 1].to_vec())?
+        let why = try { open_stream("/d/s", "s", .Always, NOW)?.close(); "" } catch { Damaged { what } => what, std.sys.IoError { path, .. } => path }
+        assert why.contains("was stored once")
+        // More than was flushed is the end of a write that nobody was told about.
+        let more = whole.clone()
+        more.push(1)
+        std.sys.Fs.write(path, more)?
+        let again = open_stream("/d/s", "s", .Always, NOW)?
+        assert again.torn == 1 && again.next_seq == 6
+        again.close()
+    }
+}
+
 test "limits that would overflow are refused" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
         let s = open_new(bloodstream.StreamConfig {})?
