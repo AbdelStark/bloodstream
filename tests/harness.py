@@ -18,10 +18,12 @@ PROGRAM = sys.argv[1]
 
 
 class Server:
-    def __init__(self, *args, env=None, file_limit=None):
+    def __init__(self, *args, env=None, file_limit=None, prepare=None):
         self.dir = tempfile.TemporaryDirectory(prefix="bloodstream-")
         self.args, self.env = args, env
         self.port = 0
+        if prepare:
+            prepare(self.dir.name)
         self.start(file_limit)
 
     def start(self, file_limit=None):
@@ -29,7 +31,7 @@ class Server:
             # A limit for files is how these tests make writes fail.
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
             if file_limit:
-                resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+                resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, resource.RLIM_INFINITY))
 
         self.process = subprocess.Popen(
             [PROGRAM, "serve", "--dir", self.dir.name, *(self.args if "--listen" in self.args else ("--listen", f"127.0.0.1:{self.port}", *self.args))],
@@ -114,14 +116,15 @@ class Cluster:
     """Servers that choose their primary themselves."""
 
     def __init__(self, n=3, *args, first=None, **more):
+        """`first` gets the directory of the first member before that starts."""
         self.ports = free_ports(n)
         self.names = [f"n{i}" for i in range(n)]
         self.spec = ",".join(f"{a}=127.0.0.1:{p}" for a, p in zip(self.names, self.ports))
         self.args, self.more = args, more
-        self.servers = [self.server(i) for i in range(n)]
+        self.servers = [self.server(i, prepare=first if i == 0 else None) for i in range(n)]
 
-    def server(self, i):
-        return Server("--listen", f"127.0.0.1:{self.ports[i]}", "--cluster", self.spec, "--node", self.names[i], *self.args, **self.more)
+    def server(self, i, **once):
+        return Server("--listen", f"127.0.0.1:{self.ports[i]}", "--cluster", self.spec, "--node", self.names[i], *self.args, **self.more, **once)
 
     def primary(self, token=""):
         """The server that says it is the primary, or None."""

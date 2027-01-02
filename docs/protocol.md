@@ -24,7 +24,7 @@ A refused request had no effect. If the connection ends before the answer, the o
 | 5 | conflict | the text is the sequence number that was found |
 | 6 | lease lost | the text is the sequence number of the message |
 | 7 | too large | |
-| 8 | storage failure | the stream is shut until the server restarts |
+| 8 | storage failure | the stream is closed, and the server tries to open it again every 5 seconds |
 | 9 | follower | this server copies another one and takes no writes. In a cluster, connect to the others: one of them is the primary, or will be soon |
 | 10 | forbidden | the token does not allow this |
 | 11 | full | a limit of the server is reached |
@@ -55,10 +55,11 @@ Stream and consumer names have 1 to 64 lowercase letters, digits, `_` and `-`, a
 | 16 | `VOTE` | see Clusters | |
 | 17 | `BEAT` | see Clusters | |
 | 18 | `COPY` | see Clusters | |
+| 19 | `STREAM_CHANGE` | as `STREAM_CREATE` | |
 
 `start` is a kind u8 and a value u64: 0 for a sequence number, 1 for a time in microseconds since 1970, 2 for after the newest message. `leases` is n u32 and n times a sequence number u64 and a lease u64. The verbs are 1 done, 2 hand out again after `ms`, 3 extend to `ms` from now.
 
-`lease_ms` is 1 to 31536000000, a year, and `ms` at most that. `retain_ms` is at most 3153600000000 and `dedupe_ms` at most 86400000.
+`lease_ms` is 1 to 31536000000, a year, and `ms` at most that. `retain_ms` is at most 3153600000000 and `dedupe_ms` at most 86400000. In `STREAM_CHANGE` the value 2^64 - 1 leaves a limit as it is. Servers before 0.2 refuse this request as a bad one.
 
 `HELLO` is needed only if the server has tokens. Until a good one has come, a request can have 1024 bytes at most, and the server hangs up after 10 seconds.
 

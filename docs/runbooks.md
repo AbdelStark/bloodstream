@@ -28,7 +28,7 @@ A primary needs a majority: 2 of 3, or 3 of 5. `/readyz` of each member says wha
 **In a cluster the stream goes on, if the member is a follower. On a single server nobody can use this stream, and the others go on.**
 
 1. The log of the server names the file and the reason.
-2. A write failed: look at the disk and its free space, and restart the server. It reads back what is really there.
+2. A write failed: look at the disk and its free space, and make room. The server opens the stream again within seconds. Errors of the disk itself do not go away: replace it.
 3. The files are damaged: a member of a cluster copies the stream again by itself at its next start. For a single server see [operations](operations.md#when-something-is-wrong). Do not delete anything before you have a copy.
 4. Damage without a power failure means that a disk is going bad. Replace it.
 
@@ -75,12 +75,21 @@ The same questions as for a member that does not catch up.
 2. Cloud volumes have a limit for operations and for throughput, and some have credits that run out. Look at the graphs of the provider.
 3. Many small publishers share one flush, so more load does not need more flushes. One slow disk in a cluster of three is hidden by the other two. Two are not.
 
+## No backup
+
+**The service works, but there is nothing recent to go back to.** The chart has this alert if it makes the backups.
+
+1. `kubectl get jobs` and `kubectl logs job/…` of the last one. It says what it could not do.
+2. `none of … is a primary that answers`: the cluster has no primary, or a network policy keeps the job out.
+3. `No space left on device`: make the claim larger, or keep fewer copies.
+4. Then make one by hand: `kubectl create job --from=cronjob/NAME-backup by-hand`.
+
 ## The disk is nearly full
 
 **At 100 % of `--max-bytes` publishing is refused with `full`. Reading goes on.**
 
 1. Which stream grows? See the dashboard, or `bloodstream info`.
-2. Set `retain_bytes` or `retain_ms` when you create streams. For one that exists already, create a new one and move the publishers.
+2. Set a limit for it: `bloodstream change events --retain-bytes 50000000000`, or `--retain-ms`. The oldest messages go within seconds, for good.
 3. Or make the disk larger on every member, one after the other, and then raise `--max-bytes`.
 4. `removed/` in the data directory keeps deleted streams for a day, and `.torn` files next to segments can be deleted.
 

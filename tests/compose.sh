@@ -25,8 +25,23 @@ wait "$witness"
 wait_for 'sum(bloodstream_cluster_joined)' 3
 wait_for 'sum(up)' 3
 
+# The backup service makes a copy every night, and here one more. Then everything else is lost.
+python3 tests/witness.py 3 "$servers" kept
+$compose run --rm backup backup /data --keep 7 --server a:7433,b:7433,c:7433
+$compose down
+docker volume rm bloodstream_data-a bloodstream_data-b bloodstream_data-c
+$compose run --rm restore
+$compose up --detach --wait
+found=$(python3 tests/witness.py 3 "$servers" kept)
+echo "$found"
+echo "$found" | grep -q "^[1-9][0-9]* messages were there"
+wait_for 'sum(bloodstream_cluster_joined)' 3
+wait_for 'sum(up)' 3
+
 # The alerts are loaded and silent, and Grafana knows the dashboard.
-[ "$(curl -fsS http://127.0.0.1:9090/api/v1/rules | python3 -c 'import json, sys; print(sum(r["health"] == "ok" for g in json.load(sys.stdin)["data"]["groups"] for r in g["rules"]))')" -ge 11 ]
+rules() { curl -fsS http://127.0.0.1:9090/api/v1/rules | python3 -c 'import json, sys; print(sum(r["health"] == "ok" for g in json.load(sys.stdin)["data"]["groups"] for r in g["rules"]))'; }
+for _ in $(seq 60); do [ "$(rules)" -ge 11 ] && break; sleep 1; done
+[ "$(rules)" -ge 11 ]
 [ "$(ask 'count(ALERTS{alertstate="firing"}) or vector(0)')" = 0 ]
 for _ in $(seq 60); do curl -fsS http://127.0.0.1:3000/api/dashboards/uid/bloodstream > /dev/null 2>&1 && break; sleep 1; done
 curl -fsS http://127.0.0.1:3000/api/dashboards/uid/bloodstream > /dev/null

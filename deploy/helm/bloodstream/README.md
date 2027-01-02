@@ -29,6 +29,22 @@ Clients take the addresses of all members, which `helm install` prints, and find
 
 [values.yaml](values.yaml) explains every value.
 
+## Backups
+
+```sh
+helm upgrade bloodstream … --reuse-values --set backup.enabled=true --set backup.size=50Gi
+```
+
+A CronJob makes a copy of all streams each night while the cluster runs, checks it, and keeps the last seven. They are on a volume of their own, which stays when the chart is uninstalled. With `prometheusRule.enabled` and kube-state-metrics an alert fires if none worked for two days. A volume in the same data center does not help if that is gone: copy it elsewhere, for example with the snapshots of your storage class.
+
+To begin a new cluster with a backup, install the chart in the same namespace:
+
+```sh
+helm install bloodstream … --set restore.fromClaim=bloodstream-backup       # and restore.copy=20270102T021700Z for an older one
+```
+
+A job fills the volume of the first member, and the others copy from it. If that volume exists already, the installation fails and nothing is changed. This is also the way to a cluster with more members.
+
 ## Later
 
 | | |
@@ -40,4 +56,4 @@ Clients take the addresses of all members, which `helm install` prints, and find
 | **Larger volumes** | If the class allows it, make each claim larger with `kubectl edit pvc`. Then delete the StatefulSet with `--cascade=orphan`, and `helm upgrade` with the new size. |
 | **Uninstall** | The volumes stay, unless `persistence.whenDeleted` is `Delete`. |
 
-`tests/kubernetes.sh` does an upgrade, deletes the pod of the primary and throws a volume away, in every change of this chart, while a client publishes. It checks that nothing confirmed is missing.
+`tests/kubernetes.sh` does an upgrade, deletes the pod of the primary throws a volume away, and then restores a new cluster from a backup, in every change of this chart, while a client publishes. It checks that nothing confirmed is missing.

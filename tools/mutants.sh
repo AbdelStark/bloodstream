@@ -20,7 +20,7 @@ if text.count(old) != 1:
 open(path, "w").write(text.replace(old, new))
 PY
   if [ -n "${5:-}" ]; then tests="$5"; else tests=60; fi
-  (cd "$dir" && blood test --db "$dir/.db" server -k cut -k copy -k damage --engine native --shrink-probes 0 >log 2>&1
+  (cd "$dir" && blood test --db "$dir/.db" server -k cut -k copy -k damage -k flush -k disk --engine native --shrink-probes 0 >log 2>&1
     BLOOD_TEST_TIMEOUT_MS=300000 blood test --db "$dir/.db" server -k cut -k copy --engine native --seeds "$tests" --shrink-probes 0 >>log 2>&1) &
 }
 
@@ -33,6 +33,8 @@ rule() { # name, text to replace, replacement, seeds
 # The unchanged code must pass, or a catch means nothing.
 mutant unchanged server/stream.blood 'if s.must_wait() { sync_file(s.active)? }' 'if s.must_wait() { sync_file(s.active)? }'
 mutant no-flush server/stream.blood 'if s.must_wait() { sync_file(s.active)? }' 'if false { sync_file(s.active)? }'
+mutant trust-the-cache server/stream.blood '    write_again(s, safe)?
+' ''
 mutant split-batches server/stream.blood 'if !r.more() {' 'if true {'
 mutant no-checksum server/stream.blood 'if !r.intact(b) { break }' ''
 mutant roll-without-flush server/stream.blood 'sync_file(s.active)?
@@ -51,13 +53,14 @@ rule vote-without-data '        cl.file.id = id.clone()
         e.lineage.id = id' '        cl.file.id = id.clone()
         cl.file.joined = true
         e.lineage.id = id'
-rule join-at-once '    if k.life.is_empty() { return false }' '    if k.life.is_empty() { return false } else { return true }' 40450:60
+rule join-at-once '    if k.life.is_empty() { return false }' '    if k.life.is_empty() { return false } else { return true }' 1
 rule vote-after-damage '    c.file.joined = false
 ' ''
 rule delete-at-once '{ at <= seen }' '{ true }'
 rule new-term-for-deleted 't.begun = std.u64.MAX; continue }' 't.begun = t.stream.begin_term(cl.file.term); continue }'
 rule confirm-before-listed '    if t.listed > roster || t.stream.failed { return }
 ' '' 1
+rule forget-limits 't.change = .Some((roster_end, x.config))' ''
 rule answer-after-the-fall 'for c in mut conns { if c.fd != -1 && !c.upstream &&' 'for c in mut conns { if c.fd == -7 && !c.upstream &&'
 wait
 for dir in "$work"/*/; do

@@ -1,0 +1,115 @@
+/// Dated copies of a server in one directory, and the way back from them.
+///
+/// A finished segment never changes. So a new copy shares those files with the one before it, as hard
+/// links, and costs only what is new. Each copy is whole by itself: deleting one leaves the others as
+/// they are.
+namespace bloodstream.server
+
+/// Where a copy is made. It gets its name once it is complete and checked.
+priv const UNFINISHED: str = "unfinished"
+
+/// Whether `name` is that of a dated copy, like `20270102T094512Z`. They sort by time.
+priv fn is_dated(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.len() != 16 { return false }
+    for i in 0..16u64 {
+        let c = b[i]
+        let good = match i { 8 => c == 84, 15 => c == 90, _ => c >= 48 && c <= 57 }
+        if !good { return false }
+    }
+    true
+}
+
+/// The names of the copies in `top`, the oldest first.
+priv fn dated_copies(top: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = [d.name.clone() for d in std.sys.Fs.list(top)? if is_dated(d.name)]
+    out.sort()
+    out
+}
+
+/// Makes the directory for the next copy below `top` and answers its path. If `reuse`, it begins with
+/// what the newest copy has.
+pub fn begin_archive(top: str, reuse: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(top)?
+    let dir = "$top/$UNFINISHED"
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all("$dir/streams")?
+    let old = dated_copies(top)?
+    if !reuse || old.is_empty() { return dir }
+    let from = "$top/${old[old.len() - 1]}"
+    if !std.sys.Fs.exists("$from/lineage.json")? { return dir }
+    copy_small("$from/lineage.json", "$dir/lineage.json")?
+    for d in std.sys.Fs.list("$from/streams")? { if bloodstream.is_name(d.name) { copy_stream("$from/streams/${d.name}", "$dir/streams/${d.name}", true)? } }
+    dir
+}
+
+/// Gives the copy in `unfinished` its name, and deletes the oldest ones so that `keep` are left.
+/// Answers the path of the new one.
+pub fn end_archive(top: str, keep: u64, at: std.time.Timestamp) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.time.format_civil(std.time.utc(at), "%Y%m%dT%H%M%SZ")
+    std.sys.Fs.rename("$top/$UNFINISHED", "$top/$name")?
+    sync_directory(top)?
+    let all = dated_copies(top)?
+    let extra = all.len().saturating_sub(std.num.max(keep, 1))
+    for i in 0..extra { if all[i] != name { std.sys.Fs.remove_tree("$top/${all[i]}")? } }
+    "$top/$name"
+}
+
+/// Copies the streams of `from` to the empty directory `to`, where a new server or the first member of a
+/// new cluster can start with them. `from` is a copy, or a directory of dated ones, and then the newest
+/// is taken. Answers which.
+pub fn restore(from: str, to: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let source = from.clone()
+    if !std.sys.Fs.exists("$from/streams")? {
+        let all = if std.sys.Fs.exists(from)? { dated_copies(from)? } else { [] }
+        if all.is_empty() { fail Damaged { what: "$from is not a copy of a server" } }
+        source = "$from/${all[all.len() - 1]}"
+    }
+    for c in verify(source)? { if !c.problems.is_empty() { fail Damaged { what: c.problems[0].clone() } } }
+    std.sys.Fs.make_dir_all(to)?
+    // Left over from a start that did nothing. Anything else stays as it is.
+    let used = std.sys.Fs.exists("$to/lineage.json")? || std.sys.Fs.exists("$to/cluster.json")?
+    if std.sys.Fs.exists("$to/streams")? { if !std.sys.Fs.list("$to/streams")?.is_empty() { used = true } }
+    if used { fail Damaged { what: "$to has data already" } }
+    let half = "$to/restoring"
+    if std.sys.Fs.exists(half)? { std.sys.Fs.remove_tree(half)? }
+    std.sys.Fs.make_dir_all(half)?
+    for d in std.sys.Fs.list("$source/streams")? { if bloodstream.is_name(d.name) { copy_stream("$source/streams/${d.name}", "$half/${d.name}", false)? } }
+    sync_directory(half)?
+    if std.sys.Fs.exists("$to/streams")? { std.sys.Fs.remove_tree("$to/streams")? }
+    // All of it appears at once.
+    std.sys.Fs.rename(half, "$to/streams")?
+    sync_directory(to)?
+    source
+}
+
+/// Copies the files of one stream. With `share`, finished segments are linked where the file system can.
+priv fn copy_stream(from: str, to: str, share: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$from/stream.json")? { return }
+    std.sys.Fs.make_dir_all(to)?
+    let names = [d.name.clone() for d in std.sys.Fs.list(from)?]
+    names.sort()
+    let newest = ""
+    for n in names { if n.ends_with(".seg") { newest = n.clone() } }
+    for n in names {
+        if n.ends_with(".seg") {
+            if share && n != newest {
+                let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str("$from/$n"), std.path.OsPath.from_str("$to/$n"))
+                if linked is .Ok(_) { continue }
+            }
+            let _ = std.sys.Fs.copy_file("$from/$n", "$to/$n")?
+            let fd = open_file("$to/$n", .ReadWrite)?
+            defer close_file(fd)
+            sync_file(fd)?
+        } else if n == "stream.json" || n == FLUSHED || n.ends_with(".idx") { copy_small("$from/$n", "$to/$n")? }
+    }
+    sync_directory(to)?
+}
+
+priv fn copy_small(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(to, std.sys.Fs.read(from)?, .Stable)?
+}
+
+priv fn sync_directory(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}

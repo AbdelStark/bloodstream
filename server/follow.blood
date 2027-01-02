@@ -351,8 +351,9 @@ priv fn heard_topics(mut e: Engine, mut src: Source, body: [u8], now: Now) needs
     let i: u64 = 0
     while i < e.topics.len() {
         let kept = false
-        for k in src.copies { if k.name == e.topics[i].stream.name && k.uid == e.topics[i].stream.uid { kept = true } }
-        if kept { i += 1; continue }
+        let limits = e.topics[i].stream.config
+        for k in src.copies { if k.name == e.topics[i].stream.name && k.uid == e.topics[i].stream.uid { kept = true; limits = k.config } }
+        if kept { set_limits(mut e, i, limits)?; i += 1; continue }
         set_aside(mut e, i, now)?
     }
 }

@@ -23,7 +23,9 @@ One thread does all the work, in rounds:
 
 Nothing is sent to a client before step 4, so an answer can never be ahead of its commit. While a flush runs, requests pile up in the sockets and share the next one. That is why there is no batching delay to set.
 
-If a commit fails, nobody can know what is on the disk. The connections that wrote to that stream in this round are closed without an answer, and the stream stays shut until the server starts again and reads what is really there.
+If a commit fails, nobody can know what is on the disk. The connections that wrote to that stream in this round are closed without an answer, and the stream is closed. Then the server does what it does after a restart: it cuts off what was never committed, reads the log back, and opens the stream again. A member of a cluster ends its process instead, because a member that does not know what it has must not vote.
+
+After a failed flush Linux can forget that the bytes in its memory are not on the disk. They can be read, and the next flush reports success without writing them. So whatever lies after the last flush that worked is written once more before it counts.
 
 ## Work queues
 
@@ -72,7 +74,7 @@ Three to nine servers can choose the primary themselves. The protocol is a relat
 
 **Logs that went apart.** A member that was the primary can have an end that nobody else has. It asks the new primary to go on from its address, with the last term and a checksum of its log. If they do not fit, the answer names the place where the two logs part, and the member cuts there. What it cuts was never confirmed.
 
-**The roster.** Which streams exist is itself a log, `$cluster`, with the name, the identity and the limits of each stream. A stream counts from the moment its entry is confirmed, and no message in it is confirmed before that. A deleted stream keeps its files until the deletion is confirmed. A primary that inherits a deletion which is not confirmed yet does not touch that stream, because the deletion can still be undone.
+**The roster.** Which streams exist is itself a log, `$cluster`, with the name, the identity and the limits of each stream. A later entry for the same stream changes its limits. A stream counts from the moment its entry is confirmed, and no message in it is confirmed before that. A deleted stream keeps its files until the deletion is confirmed. A primary that inherits a deletion which is not confirmed yet does not touch that stream, because the deletion can still be undone.
 
 **Lost disks.** The proof above needs members that do not forget. A member with an empty or a damaged disk does forget, its own votes too. So it does not vote and its copies do not count until two things are true: it has everything that the primary had when the member came back, and a majority without it has confirmed after that moment that the primary is still the primary. A cluster of three survives one lost disk at a time.
 

@@ -31,6 +31,33 @@ persistence:
   # What happens to the volumes when the chart is uninstalled: Retain or Delete.
   whenDeleted: Retain
 
+# Dated copies of all streams on a volume of their own, made while the cluster runs. Files that did not
+# change are shared between the copies. The volume stays when the chart is uninstalled.
+backup:
+  enabled: false
+  schedule: "17 2 * * *"
+  # How many copies to keep.
+  keep: 7
+  size: 50Gi
+  storageClass: ""
+  # A claim of your own instead of one that the chart makes.
+  existingClaim: ""
+  # The alert, with prometheusRule.enabled and kube-state-metrics, if no backup worked for so long.
+  alertAfterHours: 50
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+# A new cluster begins with a backup. Only read by the first installation.
+restore:
+  # The claim with the backups, in the same namespace.
+  fromClaim: ""
+  # The name of a copy, like 20270102T021700Z. The newest if empty.
+  copy: ""
+
 server:
   # Silence of the primary, in milliseconds, before the others choose a new one.
   electionMs: 1000

@@ -147,6 +147,33 @@ def test_rolling_restart():
         assert p.longest < 2
 
 
+def test_change_limits():
+    """New limits hold on all members, and the next primary knows them."""
+    with Cluster(3) as c:
+        c.led()
+        with c.client(timeout=5) as k:
+            k.create_stream("a")
+            k.publish("a", "x", b"1")
+            k.change_stream("a", retain_bytes=5_000_000)
+            k.change_stream("a", retain_ms=77_000_000)
+            assert limits_of(k) == (5_000_000, 77_000_000)
+        old = c.led()
+        old.stop(signal.SIGKILL)
+        assert c.led() is not old
+        with c.client(timeout=5) as k:
+            assert limits_of(k) == (5_000_000, 77_000_000)
+            k.change_stream("a", retain_bytes=0)
+        old.start()
+        for s in c.servers:
+            with s.client(timeout=5) as k:
+                until(lambda k=k: limits_of(k) == (0, 77_000_000), "the limits")
+
+
+def limits_of(k):
+    info = k.info()["streams"]
+    return (info[0]["retain_bytes"], info[0]["retain_ms"]) if info else None
+
+
 def test_new_disk():
     with web() as c:
         first = c.led()
@@ -351,6 +378,32 @@ def test_tokens():
                 assert p.returncode == 0, p.stderr
                 v = subprocess.run([PROGRAM, "verify", "--dir", to], capture_output=True, text=True, timeout=30)
                 assert v.returncode == 0 and '"messages":1' in v.stdout.replace(" ", "") or "1 message" in v.stdout, v.stdout
+
+
+def test_restore_a_cluster():
+    """Everything is gone but a backup. A new cluster, here with five members, goes on from it."""
+    def bloodstream(*args):
+        p = subprocess.run([PROGRAM, *args], capture_output=True, text=True, timeout=30)
+        assert p.returncode == 0, p.stderr
+
+    with tempfile.TemporaryDirectory() as d:
+        with Cluster(3) as c:
+            c.led()
+            with c.client(timeout=5) as k:
+                k.create_stream("a")
+                k.create_consumer("a", "w")
+                for i in range(50):
+                    k.publish("a", "x", str(i).encode())
+            bloodstream("backup", d, "--keep", "3", "--server", ",".join(f"127.0.0.1:{x}" for x in c.ports))
+        with Cluster(5, first=lambda to: bloodstream("restore", d, "--dir", to)) as c:
+            c.led()
+            with c.client(timeout=5) as k:
+                until(lambda: [m.payload for m in everything(k)] == [str(i).encode() for i in range(50)], "the past")
+                assert k.publish("a", "x", b"goes on") == 51
+                assert len(k.pull("a", "w", max=99).messages) == 51
+            for s in c.servers:
+                with s.client(timeout=5) as k:
+                    until(lambda k=k: len(everything(k)) == 51, "the copy")
 
 
 def test_wrong_starts():

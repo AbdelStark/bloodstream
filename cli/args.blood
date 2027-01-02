@@ -9,6 +9,8 @@ pub enum Command {
     Serve(Serve)
     /// Create a stream.
     Create(Create)
+    /// Change the limits of a stream.
+    Change(Change)
     /// Delete a stream and all of its messages.
     Delete(Delete)
     /// Show the state of the server or of one stream.
@@ -37,6 +39,8 @@ pub enum Command {
     Verify(Verify)
     /// Copy all streams of a running server to a directory, or bring such a copy up to date.
     Backup(Backup)
+    /// Put a copy into an empty data directory, for a new server or the first member of a new cluster.
+    Restore(Restore)
     /// Measure a running server.
     Bench(Bench)
 }
@@ -107,7 +111,19 @@ pub struct Verify {
 pub struct Backup {
     @cli.Command(positional: true, help: "directory for the copy")
     pub dir: str
+    @cli.Command(help: "make a dated copy in the directory and keep this many; 0 for one copy without a date", default: "0")
+    pub keep: u64
+    @cli.Command(help: "go on and make a copy every so many hours; 0 for only one", default: "0")
+    pub every: u64
     pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Restore {
+    @cli.Command(positional: true, help: "a copy made by backup, or the directory of the dated ones, and then the newest")
+    pub from: str
+    @cli.Command(help: "data directory of the new server, which must be empty", default: "data")
+    pub dir: str
 }
 
 @derive(cli.Command)
@@ -122,6 +138,21 @@ pub struct Create {
     pub segment_bytes: u64
     @cli.Command(help: "how long a message id is remembered", default: "120000")
     pub dedupe_ms: u64
+    pub remote: Remote
+}
+
+@derive(cli.Command)
+pub struct Change {
+    @cli.Command(positional: true, help: "name of the stream")
+    pub stream: str
+    @cli.Command(help: "drop the oldest messages above this size; 0 for no limit")
+    pub retain_bytes: Option<u64>
+    @cli.Command(help: "drop messages older than this; 0 for no limit")
+    pub retain_ms: Option<u64>
+    @cli.Command(help: "size of one file of the log")
+    pub segment_bytes: Option<u64>
+    @cli.Command(help: "how long a message id is remembered")
+    pub dedupe_ms: Option<u64>
     pub remote: Remote
 }
 

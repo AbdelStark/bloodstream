@@ -111,6 +111,19 @@ variable "volume_kms_key_arn" {
   default     = null
 }
 
+variable "snapshots" {
+  description = "Snapshots of every volume, made by the Data Lifecycle Manager: how often, and how many to keep for each volume. None if null."
+  type = object({
+    every_hours = optional(number, 24)
+    keep        = optional(number, 7)
+  })
+  default = {}
+  validation {
+    condition     = var.snapshots == null ? true : contains([1, 2, 3, 4, 6, 8, 12, 24], var.snapshots.every_hours) && var.snapshots.keep >= 1 && var.snapshots.keep <= 1000
+    error_message = "every_hours is 1, 2, 3, 4, 6, 8, 12 or 24, and keep is 1 to 1000."
+  }
+}
+
 variable "election_ms" {
   description = "Silence of the primary, in milliseconds, before the others choose a new one."
   type        = number

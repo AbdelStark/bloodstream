@@ -227,6 +227,11 @@ class Client:
         """0 means no limit, or the default size of a segment."""
         self._ask(2, _short(name) + struct.pack("<QQQQ", retain_bytes, retain_ms, segment_bytes, dedupe_ms))
 
+    def change_stream(self, name: str, *, retain_bytes=None, retain_ms=None, segment_bytes=None, dedupe_ms=None):
+        """Changes the limits that are given. What they ask to delete goes within seconds."""
+        limits = [(1 << 64) - 1 if v is None else v for v in (retain_bytes, retain_ms, segment_bytes, dedupe_ms)]
+        self._ask(19, _short(name) + struct.pack("<QQQQ", *limits))
+
     def delete_stream(self, name: str):
         self._ask(3, _short(name))
 

@@ -48,7 +48,7 @@ Start the server with `--tokens tokens.json`. After a change send it a `SIGHUP`:
 |---|---|
 | `read` | read messages and histories, see the state of streams |
 | `write` | the same, and publish, fork, create and use work queues |
-| `admin` | the same, and create and delete streams; without a list of streams also replicate and promote |
+| `admin` | the same, and create, change and delete streams; without a list of streams also replicate and promote |
 | `replica` | copy all streams, and read; for followers and backups |
 
 Clients pass their token in the environment variable `BLOODSTREAM_TOKEN` or with `--token`, which other users of the machine can see.
@@ -84,7 +84,7 @@ Clients take all addresses and find the primary: `-s 10.0.0.1:7433,10.0.0.2:7433
 | **Take the data out of a cluster** | If a majority is lost for good: stop what is left, take the member with the largest `last_seq`, delete `cluster.json` and the directory `streams/$cluster`, and start it without `--cluster`. What only the lost members had is gone. Found a new cluster from it. |
 | **Wait longer before an election** | `--election-ms`, 1000 by default, the same on all. Raise it if elections happen while all servers run, for example over slow networks. |
 
-The members of a cluster cannot be changed while it runs. To get from three to five, found a new cluster from a backup.
+The members of a cluster cannot be changed while it runs. To get from three to five, found a new cluster from a [backup](#restore).
 
 A member whose disk fails ends its process and says why. Let systemd or Kubernetes start it again: it reads back what the disk really has. If a log is damaged, the member copies that stream from the primary.
 
@@ -136,9 +136,30 @@ A stream that is deleted on the primary is deleted on the followers, but its fil
 bloodstream backup /backup/bloodstream -s 127.0.0.1:7433
 ```
 
-This copies all streams of a running server and checks the copy. Run it again into the same directory, and it brings only what is new. A `replica` token is enough. For a cluster give all addresses, and it takes the primary. To restore, copy the directory and start a server on it: `bloodstream serve --dir /restored`.
+This copies all streams of a running server and checks the copy. Run it again into the same directory, and it brings only what is new. A `replica` token is enough. For a cluster give all addresses, and it takes the primary.
 
-A snapshot of the whole file system, taken at one moment, works as well.
+One such copy follows the server in everything, mistakes included. To be able to go back further, keep several:
+
+```sh
+bloodstream backup /backup --keep 7 -s 10.0.0.1:7433,10.0.0.2:7433,10.0.0.3:7433
+```
+
+Each run makes a copy with the time as its name, like `/backup/20270102T021700Z`, checks it, and only then deletes the oldest. Files that did not change are shared between the copies, so each one costs what is new since the last. Keep them on another machine, or at least on another disk. `--every 24` goes on and makes one each day.
+
+It is set up already, or a switch away, in [Kubernetes](../deploy/helm/bloodstream/README.md#backups), in [Docker Compose](../deploy/compose/compose.yaml) and on [AWS](../deploy/terraform/aws/README.md#snapshots).
+
+### Restore
+
+```sh
+bloodstream restore /backup --dir /var/lib/bloodstream                      # the newest copy
+bloodstream restore /backup/20270102T021700Z --dir /var/lib/bloodstream     # this one
+```
+
+It checks the copy and puts it into an empty directory. It never writes where data is. Start a server on it, or the first member of a new cluster, and the other members with empty directories: they copy everything. Messages keep their numbers and times, and queues go on where they were at the moment of the backup. So messages that were done after it are handed out again.
+
+Try this before you need it. The tests of this repository do it for a single server, for Compose and for Kubernetes.
+
+A snapshot of the whole file system, taken at one moment, works as well. `restore` takes the data directory of a member from a snapshot too.
 
 ## Watching
 
@@ -173,17 +194,19 @@ Delivered messages of a work queue that failed `max_deliver` times are in `$dead
 | `--max-connections` | 4096 | more are closed at once; raise `LimitNOFILE` with it |
 | `--max-streams` | 1024 | |
 | `--max-bytes` | none | publishing is refused above this size of all logs, and reading goes on. Set it below the size of the disk |
-| `retain_bytes`, `retain_ms` of a stream | none | the oldest segments are deleted |
+| `retain_bytes`, `retain_ms` of a stream | none | the oldest messages are deleted, in steps of a segment |
+
+`bloodstream change <stream> --retain-bytes … --retain-ms …` gives a stream new limits while it is in use, with 0 for none. What they ask to delete goes within seconds and cannot be brought back. Messages are deleted in whole files: with `retain_ms` a message can stay for up to twice that time, and with `retain_bytes` the files of the stream are at most a quarter of it, or 64 KiB.
 
 Memory: about 115 bytes for each subject with a message in the log, about 105 bytes for each message id within the window of the stream (`dedupe_ms`), and a few kilobytes for each connection. Measured with short names and a million of each.
 
 ## When something is wrong
 
-**The disk is full, or a write fails.** The stream is shut, connections that wrote to it are closed, and the other streams go on. Make room and restart the server. It reads back what is really on the disk. Nothing that was confirmed is missing.
+**The disk is full, or a write fails.** The stream is closed, connections that wrote to it are closed without an answer, and the other streams go on. The server reads back what the disk really has and opens the stream again, and tries this every 5 seconds. So make room, and it goes on by itself. Nothing that was confirmed is missing. A member of a cluster ends its process instead, and another one leads while it is away. `--max-bytes` keeps it from coming to this.
 
 **The log says `dropped … bytes after the last whole commit`.** The server was killed while it wrote. Those bytes were never confirmed. They are kept in a `.torn` file next to the segment, which you can delete.
 
-**A stream is out of service because its files are damaged.** `bloodstream verify --dir …` names the file and the position, also while the server runs. On a follower, or if there is one, this heals itself: promote the follower, or delete the stream's directory on the follower. On a server without followers take the stream's directory from a backup. If there is none, you can keep what comes before the damage: stop the server, copy the stream's directory to a safe place, and delete the file `flushed` in it if the damage is in the newest segment. On the next start the server drops everything from the damage on, confirmed messages included, and puts the bytes into a `.torn` file.
+**A stream is out of service because its files are damaged.** `bloodstream verify --dir …` names the file and the position, also while the server runs. On a follower, or if there is one, this heals itself: promote the follower, or delete the stream's directory on the follower. On a server without followers stop it and take the stream's directory from a backup. If there is none, you can keep what comes before the damage: stop the server, copy the stream's directory to a safe place, and delete the file `flushed` in it if the damage is in the newest segment. On the next start the server drops everything from the damage on, confirmed messages included, and puts the bytes into a `.torn` file.
 
 **`is in use by another server`.** Only one process can have a data directory. Do not put it on a network file system: locks and flushes do not mean the same there.
 

@@ -291,6 +291,7 @@ priv fn run(mut l: Loop, mut e: Engine, o: Options, names: Names, listener: i32,
         if now.mono >= tidy_at {
             let flush_due = now.mono >= flush_at
             e.tidy(now, flush_due)
+            e.mend(now)
             tidy_at = now.mono + if e.sync == .Interval { SYNC_EVERY_MS } else { 1000 }
             if flush_due { flush_at = now.mono + SYNC_EVERY_MS }
             lose_patience(mut l, e, now)

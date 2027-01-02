@@ -13,6 +13,12 @@ spec:
       from:
         - podSelector:
             matchLabels: {{- include "bloodstream.selector" . | nindent 14 }}
+        {{- if .Values.backup.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bloodstream-backup
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- end }}
         {{- with .Values.networkPolicy.clientsFrom }}
         {{- toYaml . | nindent 8 }}
         {{- else }}

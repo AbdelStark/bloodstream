@@ -176,6 +176,9 @@ export async function connect(options: ConnectOptions = {}): Promise<Client> {
   throw why;
 }
 
+/** Leaves a limit as it is. */
+const KEEP = Buffer.alloc(8, 255);
+
 class Writer {
   private parts: Buffer[] = [];
   private size = 0;
@@ -362,6 +365,13 @@ export class Client {
 
   async createStream(name: string, o: StreamOptions = {}): Promise<void> {
     await this.ask(2, new Writer().short(name).u64(o.retainBytes ?? 0).u64(o.retainMs ?? 0).u64(o.segmentBytes ?? 0).u64(o.dedupeMs ?? 120_000));
+  }
+
+  /** Changes the limits that are given. What they ask to delete goes within seconds. */
+  async changeStream(name: string, o: StreamOptions): Promise<void> {
+    const body = new Writer().short(name);
+    for (const v of [o.retainBytes, o.retainMs, o.segmentBytes, o.dedupeMs]) v === undefined ? body.raw(KEEP) : body.u64(v);
+    await this.ask(19, body);
   }
 
   async deleteStream(name: string): Promise<void> {

@@ -35,6 +35,24 @@ services:
     ports: ["127.0.0.1:7453:7433"]
     volumes: ["data-c:/data"]
 
+  # A copy of everything each night, and the last seven are kept. To go back to one:
+  #
+  #     docker compose -f deploy/compose/compose.yaml down
+  #     docker volume rm bloodstream_data-a bloodstream_data-b bloodstream_data-c
+  #     docker compose -f deploy/compose/compose.yaml run --rm restore
+  #     docker compose -f deploy/compose/compose.yaml up --detach --wait
+  backup:
+    <<: *member
+    init: true
+    command: [backup, /data, --every, "24", --keep, "7", --server, "a:7433,b:7433,c:7433"]
+    volumes: ["backup:/data"]
+  restore:
+    <<: *member
+    profiles: [restore]
+    restart: "no"
+    command: [restore, /backup, --dir, /data]
+    volumes: ["backup:/backup:ro", "data-a:/data"]
+
   prometheus:
     image: prom/prometheus:v3.17.0
     restart: unless-stopped
@@ -66,5 +84,6 @@ volumes:
   data-a:
   data-b:
   data-c:
+  backup:
   prometheus:
   grafana:

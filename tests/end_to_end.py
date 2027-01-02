@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import random
+import resource
 import shutil
 import signal
 import socket
@@ -178,6 +179,7 @@ def test_extreme_limits():
         assert c.pull("a", "w").messages[0].payload == b"1"
         for field in ("retain_ms", "dedupe_ms"):
             refused("bad request", c.create_stream, "b", **{field: 2**64 - 1})
+            refused("bad request", c.change_stream, "a", **{field: 2**64 - 2})
         assert s.process.poll() is None
 
 
@@ -223,6 +225,82 @@ def test_retention():
         s.start()
         with s.client() as d:
             assert d.fetch("a", 1).first == f.first
+
+
+def test_change_limits():
+    with Server() as s, s.client() as c:
+        c.create_stream("a", dedupe_ms=50_000)
+        for i in range(100):
+            c.publish("a", "t", b"z" * 10_000)
+        time.sleep(1.3)
+        assert c.fetch("a", 1).first == 1
+        refused("not found", c.change_stream, "b", retain_bytes=1)
+        # The files are small because of the limit, but the first one is from before it.
+        c.change_stream("a", retain_bytes=300_000, retain_ms=86_400_000)
+        for i in range(40):
+            c.publish("a", "t", b"z" * 10_000)
+        time.sleep(1.3)
+        first = c.fetch("a", 1).first
+        assert first > 100, first
+        s.stop()
+        s.start()
+        with s.client() as d:
+            now = d.info("a")["streams"][0]
+            assert (now["retain_bytes"], now["retain_ms"]) == (300_000, 86_400_000)
+            d.change_stream("a", retain_bytes=0)
+            now = d.info("a")["streams"][0]
+            assert (now["retain_bytes"], now["retain_ms"]) == (0, 86_400_000)
+
+
+def test_old_messages_go_from_a_quiet_stream():
+    with Server() as s, s.client() as c:
+        c.create_stream("a", retain_ms=1000)
+        c.create_consumer("a", "w", lease_ms=60_000)
+        c.publish("a", "t", b"old")
+        time.sleep(4.5)
+        f = c.fetch("a", 1)
+        assert (f.first, f.messages) == (2, []), f
+        assert c.publish("a", "t", b"new") == 2
+        assert [m.payload for m in c.pull("a", "w").messages] == [b"new"]
+
+
+def test_dated_backups():
+    with Server() as s, s.client() as c, tempfile.TemporaryDirectory() as d:
+        c.create_stream("a", segment_bytes=65_536, retain_ms=80_000_000)
+        c.create_consumer("a", "w")
+        where = (f"{d}/copies", "--keep", "2", "--server", f"127.0.0.1:{s.port}")
+        copies = lambda: sorted(n for n in os.listdir(f"{d}/copies") if n[0] != "." and n != "unfinished")
+        kept = []
+        for i in range(4):
+            for _ in range(100):
+                c.publish("a", "x", b"y" * 1000)
+            run("backup", *where)
+            kept = [*kept[-1:], copies()[-1]]
+            assert copies() == kept, (copies(), kept)
+            time.sleep(1.1)
+        # Finished files are there once, and every copy is whole.
+        first = f"{'0' * 20}.seg"
+        assert os.path.samefile(*(f"{d}/copies/{n}/streams/a/{first}" for n in kept))
+        for name, n in zip(kept, (300, 400)):
+            found = json.loads(run("verify", "--dir", f"{d}/copies/{name}").stdout)
+            assert (found["messages"], found["problems"]) == (n, []), found
+        # Damage in the last copy does not get into the next one.
+        with open(f"{d}/copies/{kept[1]}/streams/a/{first}", "r+b") as f:
+            f.seek(5000)
+            f.write(b"\xff")
+        run("backup", *where)
+        kept = copies()
+        assert json.loads(run("verify", "--dir", f"{d}/copies/{kept[1]}").stdout)["messages"] == 400
+        # A failure leaves the copies as they are, and a new server starts with the newest.
+        s.stop()
+        assert "does not answer" in run("backup", *where, code=1).stderr
+        assert copies() == kept
+        with Server(prepare=lambda to: run("restore", f"{d}/copies", "--dir", to)) as t, t.client() as e:
+            assert len(everything(e)) == 400 and e.info("a")["streams"][0]["retain_ms"] == 80_000_000
+            assert e.publish("a", "x", b"goes on") == 401
+            assert len(e.pull("a", "w", max=5).messages) == 5
+            assert "has data already" in run("restore", f"{d}/copies", "--dir", t.dir.name, code=1).stderr
+        assert "is not a copy" in run("restore", f"{d}/nothing", "--dir", f"{d}/other", code=1).stderr
 
 
 def test_token_and_garbage():
@@ -274,30 +352,68 @@ def test_slow_reader():
         raw.close()
 
 
+def publish_until_lost(c, size=10_000):
+    """Publishes until the disk refuses. Returns what was confirmed."""
+    acked = []
+    try:
+        for _ in range(1000):
+            acked.append(c.publish("a", "t", bytes(size)))
+    except bs.Lost:
+        return acked
+    raise AssertionError("the limit did not work")
+
+
 def test_disk_error():
-    """When the disk refuses, nobody is told that it worked, and the stream stays shut until a restart."""
-    with Server(file_limit=200_000) as s:
-        acked = []
-        with s.client() as c, s.client() as d:
+    """When the disk refuses, nobody is told that it worked. When there is room again, the stream goes on."""
+    with Server(file_limit=200_000) as s, s.client() as d:
+        with s.client() as c:
             c.create_stream("a")
             c.create_stream("b")
+            c.create_consumer("a", "w")
+            acked = publish_until_lost(c)
+        assert 5 < len(acked) < 30
+        # Another stream does not notice.
+        assert d.publish("b", "t") == 1
+        # The server opens the stream again by itself, and as long as there is no room it closes it again.
+        until(lambda: not d.info("a")["streams"][0]["failed"], "the stream is open")
+        assert [m.seq for m in everything(d)] == acked
+        with s.client() as c:
             try:
-                for i in range(100):
-                    acked.append(c.publish("a", "t", bytes(10_000)))
+                c.publish("a", "t", bytes(20_000))
                 raise AssertionError("the limit did not work")
-            except bs.Lost:
+            except (bs.Lost, bs.Refused):
                 pass
-            assert 5 < len(acked) < 30
-            refused("storage failure", d.publish, "a", "t")
-            refused("storage failure", d.fetch, "a")
-            assert d.publish("b", "t") == 1
-            assert d.info("a")["streams"][0]["failed"]
+        refused("storage failure", d.fetch, "a")
+        refused("storage failure", d.publish, "a", "t")
+        make_room(s)
+
+        def goes_on():
+            with s.client() as c:
+                return c.publish("a", "t", b"", id="after") == acked[-1] + 1 and len(c.pull("a", "w", max=99).messages) == len(acked) + 1
+
+        until(goes_on, "room")
         s.stop()
         s.start()
         with s.client() as c:
-            found = [m.seq for m in c.fetch("a", max_bytes=1 << 22).messages]
-            assert found[: len(acked)] == acked, (found, acked)
-            assert c.publish("a", "t") > acked[-1]
+            assert [m.seq for m in everything(c)] == [*acked, acked[-1] + 1]
+
+
+def test_follower_with_a_full_disk():
+    with Server() as s, s.client() as c, follower_of(s, file_limit=200_000) as t:
+        c.create_stream("a")
+        for _ in range(40):
+            c.publish("a", "t", bytes(10_000))
+        until(lambda: any("stays closed" in x or "closed until" in x or "copying stopped" in x for x in t.log), "trouble")
+        make_room(t)
+        until(lambda: same_files(s, t), "the same files", 20)
+
+
+def make_room(s):
+    if not hasattr(resource, "prlimit"):  # macOS
+        s.stop()
+        s.start()
+        return
+    resource.prlimit(s.process.pid, resource.RLIMIT_FSIZE, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
 
 
 def test_only_one_server():
@@ -497,7 +613,8 @@ def test_follower():
             until(lambda: same_files(s, t), "the same files")
             assert d.info("a")["streams"][0]["consumers"][0]["pending"] == 2
             assert [m.seq for m in d.history("a", "run.1").messages] == [m.seq for m in c.history("a", "run.1").messages]
-            for call in (lambda: d.publish("a", "x"), lambda: d.create_stream("b"), lambda: d.pull("a", "w"), lambda: d.delete_stream("a")):
+            for call in (lambda: d.publish("a", "x"), lambda: d.create_stream("b"), lambda: d.pull("a", "w"), lambda: d.delete_stream("a"),
+                         lambda: d.change_stream("a", retain_ms=1)):
                 refused("follower", call)
             # New streams follow too, and each side can be restarted.
             c.create_stream("b")
@@ -513,6 +630,8 @@ def test_follower():
             with s.client() as c2:
                 c2.publish("a", "run.1", b"after the restart")
                 until(lambda: len(everything(d)) == 303, "reconnect")
+                c2.change_stream("a", retain_ms=77_000_000)
+                until(lambda: d.info("a")["streams"][0]["retain_ms"] == 77_000_000, "new limits")
                 # Deleted streams go, but the files stay for a while.
                 c2.delete_stream("b")
                 until(lambda: len(d.info()["streams"]) == 1, "deletion")

@@ -37,6 +37,8 @@ pub const OP_PROMOTE: u8 = 15
 pub const OP_VOTE: u8 = 16
 pub const OP_BEAT: u8 = 17
 pub const OP_COPY: u8 = 18
+/// Changes the limits of a stream.
+pub const OP_STREAM_CHANGE: u8 = 19
 /// Set in the `op` of a reply.
 pub const OP_REPLY: u8 = 128
 /// The `op` of a refusal: `code: u16`, then a text.
@@ -111,12 +113,16 @@ pub fn Code.name(c: Code) -> str {
     }
 }
 
+/// In `OP_STREAM_CHANGE`: leave this limit as it is.
+pub const KEEP: u64 = std.u64.MAX
+
 /// How a stream keeps its messages. Zero means no limit, or the default for `segment_bytes`.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct StreamConfig {
     /// Drop the oldest segments while the log is larger than this.
     pub retain_bytes: u64 = 0
-    /// Drop segments whose last message is older than this.
+    /// Drop segments whose last message is older than this. A segment ends at this age at the latest,
+    /// so no message is kept for more than about twice as long.
     pub retain_ms: u64 = 0
     /// Size at which a new segment starts.
     pub segment_bytes: u64 = 268_435_456
