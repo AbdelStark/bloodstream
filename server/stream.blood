@@ -72,6 +72,8 @@ pub struct Stream {
     pub flushed: u64
     /// The file `flushed`, which says the same after a restart.
     priv mark: i32
+    /// What that file says even after a loss of power.
+    priv marked: u64
     /// Tells this stream from an earlier one of the same name.
     pub uid: str
     /// Bytes that `open_stream` cut off the end, kept in a `.torn` file.
@@ -81,6 +83,8 @@ pub struct Stream {
     pub unsynced: bool
     /// The tail holds something that must be on the disk before it is shown.
     pub must_sync: bool
+    /// The terms of a cluster that wrote this log, oldest first. What came before the first one has term 0.
+    pub terms: Vec<bloodstream.TermStart>
     /// A write or a flush failed. What is on the disk is unknown until the stream is opened again.
     pub failed: bool
     priv scratch: std.bytes.Bytes
@@ -129,11 +133,20 @@ pub fn delete_stream(move s: Stream) needs { std.sys.Fs } fails { std.sys.IoErro
 /// The name of the file that says how much of the log was flushed.
 pub const FLUSHED: str = "flushed"
 
-/// Everything up to the end was flushed. The note itself is not: after a loss of power it can be an
-/// older one, which is just as true.
+/// Everything up to the end was flushed. The note itself is not, until `settle_note`: after a loss of
+/// power it can be an older one, which is just as true.
 priv fn note_flushed(mut s: Stream) needs { std.sys.Fs } {
     s.flushed = s.tail_addr
     write_file(s.mark, 0, flushed_note(s.flushed)) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Flushes the note if it says something new. Answers whether it did. A failure costs nothing but
+/// the note.
+pub fn Stream.settle_note(mut s: Stream) -> bool needs { std.sys.Fs } {
+    if s.failed || s.marked == s.flushed { return false }
+    sync_file(s.mark) catch { std.sys.IoError { .. } => {} }
+    s.marked = s.flushed
+    true
 }
 
 priv fn flushed_note(addr: u64) -> std.bytes.Bytes {
@@ -172,8 +185,8 @@ pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
         tail: std.bytes.Bytes.new(), tail_addr: 0, next_seq: 1, time: 0,
         subjects: std.SecureMap.new()?, ids: std.SecureMap.new()?, ids_before: std.SecureMap.new()?, ids_since: now,
         consumers: Map.new(), places: Map.new(),
-        next_lease: now, seen: Place { seq: 0, addr: 0 }, gated: false, waiting: [], flushed: 0, mark: -1, uid, torn: 0,
-        unsynced: false, must_sync: false, failed: false, scratch: std.bytes.Bytes.new(),
+        next_lease: now, seen: Place { seq: 0, addr: 0 }, gated: false, waiting: [], flushed: 0, mark: -1, marked: 0, uid, torn: 0,
+        unsynced: false, must_sync: false, terms: [], failed: false, scratch: std.bytes.Bytes.new(),
     }
     let safe = flushed_before(dir)?
     for i in 0..bases.len() {
@@ -313,6 +326,8 @@ priv fn absorb(mut s: Stream, b: [u8], r: bloodstream.Record, addr: u64, active:
         if !active { return }
         let name = std.bytes.to_str(r.subject(b)) ?? ""
         if bloodstream.Event.decode(r.payload(b)) is .Some(e) {
+            if e is .Term { term } { s.terms.push(bloodstream.TermStart { term, addr }) }
+            if e is .Terms { list } { s.terms = list.clone() }
             if e is .Deliver { lease, .. } { s.next_lease = std.num.max(s.next_lease, lease + 1) }
             if e is .Restore { consumer } {
                 consumer.pending.for_each { _k, p => s.next_lease = std.num.max(s.next_lease, p.lease + 1) }
@@ -505,7 +520,12 @@ priv fn roll(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
         let b = std.bytes.Bytes.new()
         push_segment_header(mut b, base, s.next_seq, s.time)
         let last = s.next_seq - 1
-        push_control(mut b, "", .Reset, last, s.time, !s.consumers.is_empty())
+        // Terms whose records are gone cannot be asked for any more.
+        let old: u64 = 0
+        while old + 1 < s.terms.len() && s.terms[old + 1].addr <= s.first_addr() { old += 1 }
+        s.terms.drop_front(old)
+        push_control(mut b, "", .Reset, last, s.time, !s.consumers.is_empty() || !s.terms.is_empty())
+        if !s.terms.is_empty() { push_control(mut b, "", .Terms { list: s.terms.clone() }, last, s.time, !s.consumers.is_empty()) }
         let left = s.consumers.len()
         s.consumers.for_each { name, c =>
             left -= 1
@@ -673,4 +693,80 @@ pub fn Stream.locate_time(mut s: Stream, time: u64) -> Place needs { std.sys.Fs 
     walk(mut s, Place { seq: m.seq, addr: m.addr }, last.addr, std.u64.MAX) { _b, r, _a =>
         r.kind != bloodstream.KIND_MESSAGE || r.time < time
     }?
+}
+
+// ---- Logs in a cluster. docs/design.md says why, and model/Cluster.tla checks it.
+
+/// Begins `term` with a record of its own, and hides everything that was not confirmed until
+/// followers have this record. Answers the address after it.
+pub fn Stream.begin_term(mut s: Stream, term: u64) -> u64 {
+    let addr = end_addr(s)
+    log_event(mut s, "", .Term { term }, false)
+    s.terms.push(bloodstream.TermStart { term, addr })
+    s.must_sync = true
+    s.gated = true
+    s.waiting.clear()
+    end_addr(s)
+}
+
+/// The term that wrote the record before `addr`, 0 for a log that no cluster has written to.
+pub fn Stream.term_before(s: Stream, addr: u64) -> u64 {
+    let term: u64 = 0
+    for t in s.terms { if t.addr < addr { term = t.term } }
+    term
+}
+
+/// The term of the last record.
+pub fn Stream.last_term(s: Stream) -> u64 { s.term_before(s.tail_addr) }
+
+/// The newest term of this log that is not after `term`, and where it ends.
+pub fn Stream.term_end(s: Stream, term: u64) -> (u64, u64) {
+    let best: u64 = 0
+    let end = s.tail_addr
+    for t in s.terms {
+        if t.term <= term { best = t.term } else { end = t.addr; break }
+    }
+    (best, end)
+}
+
+/// Where a log that leaves another one goes back to. The other one has records of `term`, which is
+/// not after our last one, and they end at `end`.
+pub fn Stream.retreat(s: Stream, term: u64, end: u64) -> u64 {
+    let (mine, mine_end) = s.term_end(term)
+    if mine == term { std.num.min(mine_end, end) } else { mine_end }
+}
+
+/// Drops everything from `addr` on, which is the beginning of a batch or of a segment, and builds
+/// the state again. Nothing of it was ever confirmed. Nobody reads before the next `confirm`.
+pub fn cut_stream(move s: Stream, addr: u64, now: u64) -> Stream
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged }
+{
+    let dir = s.dir.clone()
+    let name = s.name.clone()
+    let bases: Vec<(u64, u64)> = [(g.base, g.len) for g in s.segments]
+    s.close()
+    std.sys.Fs.write_durable("$dir/$FLUSHED", flushed_note(addr), .Stable)?
+    // The newest goes first, so that a crash leaves the beginning of the log.
+    let i = bases.len()
+    while i > 1 && bases[i - 1].0 >= addr {
+        i -= 1
+        std.sys.Fs.remove(segment_path(dir, bases[i].0, "idx")) catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.remove(segment_path(dir, bases[i].0, "seg"))?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    let (base, len) = bases[i - 1]
+    if addr < base + SEGMENT_HEADER { fail Damaged { what: "$dir: address $addr is before the log" } }
+    // This segment goes on, and its index would describe what it was.
+    std.sys.Fs.remove(segment_path(dir, base, "idx")) catch { std.sys.IoError { .. } => {} }
+    if addr - base < len {
+        let fd = open_file(segment_path(dir, base, "seg"), .ReadWrite)?
+        let done = try { truncate_file(fd, addr - base)?; sync_file(fd)? }
+        close_file(fd)
+        if done is .Err(e) { fail e }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    let out = open_stream(dir, name, .Always, now)?
+    if out.tail_addr != addr { fail Damaged { what: "$dir: cut at $addr, and the log ends at ${out.tail_addr}" } }
+    out.gate(true)
+    out
 }

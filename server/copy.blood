@@ -16,12 +16,12 @@ pub struct Piece {
 
 /// Appends whole batches from `addr` on, about `max_bytes` of them and from one segment only. A
 /// piece that begins a segment contains its header. If `addr` was deleted already, the piece begins
-/// with the oldest segment instead. Nothing is appended if the log ends at `addr`.
-pub fn Stream.ship(mut s: Stream, addr: u64, max_bytes: u64, mut out: std.bytes.Bytes) -> Piece needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+/// with the oldest segment instead. Nothing is appended if `end` is not after
+/// `addr`. It is at most `shippable`.
+pub fn Stream.ship(mut s: Stream, addr: u64, max_bytes: u64, end: u64, mut out: std.bytes.Bytes) -> Piece needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
     let from = std.num.max(addr, s.first_addr())
     let base = s.segments[segment_of(s, from)].base
     let piece = Piece { base, addr: from }
-    let end = s.shippable()
     if from >= end { return piece }
     let start = out.len()
     let want = std.num.max(max_bytes, 64)

@@ -41,9 +41,12 @@ jobs:
       - *blood
       - run: blood build --release bloodstream.cli.main -o bloodstream
       - run: python3 tests/end_to_end.py ./bloodstream
+      - run: python3 tests/cluster.py ./bloodstream
       # Damaged requests, answers and files, with other random numbers in every run.
       - if: runner.os == 'Linux'
         run: python3 tests/fuzz.py ./bloodstream 30
+      - if: runner.os == 'Linux'
+        run: python3 tests/chaos.py ./bloodstream 60
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
@@ -66,8 +69,16 @@ jobs:
   # Breaks the server on purpose and expects the crash tests to notice.
   mutants:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - *checkout
       - *blood
       - run: tools/mutants.sh
+
+  # The rules of the cluster, checked in a model, and the model without some of them.
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - run: tools/model.sh

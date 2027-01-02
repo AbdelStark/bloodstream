@@ -9,7 +9,7 @@ on:
     inputs:
       version:
         description: Version, as in the changelog
-        default: 0.1.1
+        default: 0.2.0
         required: true
   push:
     tags: ["v*"]
@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  VERSION: ${{ github.event_name == 'push' && github.ref_name || github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || 'v0.1.1-test' }}
+  VERSION: ${{ github.event_name == 'push' && github.ref_name || github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || 'v0.2.0-test' }}
 
 jobs:
   build:

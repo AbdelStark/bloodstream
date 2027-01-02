@@ -1,6 +1,6 @@
 {
   "name": "@abdelstark/bloodstream",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Client for bloodstream: event streaming for agents",
   "license": "MIT OR Apache-2.0",
   "repository": { "type": "git", "url": "git+https://github.com/AbdelStark/bloodstream.git", "directory": "clients/typescript" },

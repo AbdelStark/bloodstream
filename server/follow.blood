@@ -34,6 +34,9 @@ priv struct Source {
     copies: Vec<Copy>
     /// Why copying does not go on, to say it once.
     trouble: str
+    /// In a cluster: the member that is copied, and when to ask it again after a refusal.
+    from: Option<u64>
+    again: u64
 }
 
 /// A stream that is being copied.
@@ -48,6 +51,10 @@ priv struct Copy {
     end: u64
     /// The logs differ, and copying more would only hide it.
     stuck: bool
+    /// In a cluster: the member that has it, the last term of what is to be adopted, and when to ask again.
+    from: u64 = 0
+    goal_term: u64 = 0
+    again: u64 = 0
 }
 
 /// How long a request of a follower waits for news.
@@ -57,7 +64,7 @@ priv const FRESH_MS: u64 = 10_000
 priv const PIECE_BYTES: u64 = 4_194_304
 
 priv fn new_source(node: str) -> Source {
-    Source { id: node.clone(), version: 0, corr: 0, topics_corr: 0, copies: [], trouble: "" }
+    Source { id: node.clone(), version: 0, corr: 0, topics_corr: 0, copies: [], trouble: "", from: .None, again: 0 }
 }
 
 priv fn save_lineage(dir: str, l: Lineage) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -95,6 +102,16 @@ priv fn open_lineage(dir: str, follow: bool) -> Lineage needs { std.sys.Fs, std.
     l
 }
 
+/// Whether the data in `dir` is that of a primary.
+priv fn is_primary_data(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text("$dir/lineage.json") catch {
+        std.Malformed { .. } => return false,
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind },
+    }
+    let l: Option<Lineage> = try std.json.decode(text)
+    if l is .Some(x) { x.primary } else { false }
+}
+
 /// The lineage of a follower that becomes the primary.
 priv fn next_lineage(old: Lineage) -> Lineage needs { std.sys.Random } fails { std.sys.IoError } {
     let parents = old.parents.clone()
@@ -126,11 +143,12 @@ priv fn wait_for_topics(mut e: Engine, mut c: Conn, slot: u64, corr: u32, mut r:
     let lineage = text(mut r)?
     let version = r.u64_le() ?? fail bad()
     let wait = (r.u32_le() ?? fail bad()).to_u64()
+    let member = (r.u8() ?? 0) != 0
     if e.source is .Some(_) { fail refuse(.Follower, "this server follows another one") }
     if !lineage.is_empty() && lineage != e.lineage.id && !e.lineage.parents.contains(lineage) { fail refuse(.Conflict, "the follower copied another lineage") }
     if c.parked >= MAX_PARKED { fail refuse(.BadRequest, "too many waiting requests") }
     c.parked += 1
-    e.watchers.push(Waiter { slot, gen: c.gen, corr, until: now.mono + wait, want: .Topics { version } })
+    e.watchers.push(Waiter { slot, gen: c.gen, corr, until: now.mono + wait, want: .Topics { version, member } })
 }
 
 /// Answers the followers that wait for a change of the list. Answers when the next one is due.
@@ -139,7 +157,7 @@ priv fn answer_watchers(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 {
     let kept: Vec<Waiter> = []
     for w in move std.mem.take(mut e.watchers) {
         if !is_there(conns, w) { continue }
-        let same = if w.want is .Topics { version } { version == e.version } else { false }
+        let (same, member) = if w.want is .Topics { version, member } { (version == e.version, member) } else { (false, false) }
         if same && now.mono < w.until {
             next = std.num.min(next, w.until)
             kept.push(move w)
@@ -147,24 +165,25 @@ priv fn answer_watchers(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 {
         }
         conns[w.slot].parked -= 1
         let at = bloodstream.begin_frame(mut conns[w.slot].out, w.corr, bloodstream.OP_TOPICS | bloodstream.OP_REPLY)
-        push_topics(e, mut conns[w.slot].out)
+        push_topics(e, member, mut conns[w.slot].out)
         bloodstream.end_frame(mut conns[w.slot].out, at)
     }
     e.watchers = kept
     next
 }
 
-priv fn push_topics(e: Engine, mut out: std.bytes.Bytes) {
+/// The roster is only for members.
+priv fn push_topics(e: Engine, member: bool, mut out: std.bytes.Bytes) {
     bloodstream.push_short(mut out, e.lineage.id)
     out.push_u64_le(e.version)
-    out.push_u32_le(e.topics.len().to_u32())
+    let n: u32 = 0
+    for t in e.topics { if member || t.stream.name != ROSTER { n += 1 } }
+    out.push_u32_le(n)
     for t in e.topics {
+        if !member && t.stream.name == ROSTER { continue }
         bloodstream.push_short(mut out, t.stream.name)
         bloodstream.push_short(mut out, t.stream.uid)
-        out.push_u64_le(t.stream.config.retain_bytes)
-        out.push_u64_le(t.stream.config.retain_ms)
-        out.push_u64_le(t.stream.config.segment_bytes)
-        out.push_u64_le(t.stream.config.dedupe_ms)
+        push_stream_config(mut out, t.stream.config)
     }
 }
 
@@ -183,7 +202,8 @@ priv fn ship_to(mut e: Engine, i: u64, mut c: Conn, slot: u64, corr: u32, mut r:
     if addr > e.topics[i].stream.local_end() || (addr > e.topics[i].stream.first_addr() && check != e.topics[i].stream.fingerprint(addr)?) {
         fail refuse(.Conflict, "the log of the follower differs from that of the primary")
     }
-    note_ack(mut e.topics[i], id, addr, now.mono)
+    // In a cluster only members count, and everybody else gets what is confirmed.
+    if e.cluster is .None { note_ack(mut e.topics[i], id, addr, now.mono, true) }
     if e.replicas > 0 {
         // Only those that are there: one that came back with an empty disk counts once.
         let have: Vec<u64> = []
@@ -199,18 +219,18 @@ priv fn ship_to(mut e: Engine, i: u64, mut c: Conn, slot: u64, corr: u32, mut r:
     true
 }
 
-priv fn note_ack(mut t: Topic, id: str, addr: u64, mono: u64) {
-    for a in mut t.acks { if a.id == id { a.addr = addr; a.heard = mono; return } }
-    t.acks.push(Ack { id: id.clone(), addr, heard: mono })
+priv fn note_ack(mut t: Topic, id: str, addr: u64, mono: u64, counts: bool) {
+    for a in mut t.acks { if a.id == id { a.addr = addr; a.heard = mono; a.counts = counts; return } }
+    t.acks.push(Ack { id: id.clone(), addr, heard: mono, counts })
 }
 
 /// Appends the next piece of the log. Answers whether there was one.
-priv fn ship_reply(mut s: Stream, addr: u64, max_bytes: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+priv fn ship_reply(mut s: Stream, addr: u64, max_bytes: u64, end: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
     let at = out.len()
     out.push_u64_le(0)
     out.push_u64_le(0)
-    out.push_u64_le(s.shippable())
-    let p = s.ship(addr, max_bytes, mut out)?
+    out.push_u64_le(end)
+    let p = s.ship(addr, max_bytes, end, mut out)?
     out.put_u64_le(at, p.base)
     out.put_u64_le(at + 8, p.addr)
     out.len() > at + 24
@@ -319,13 +339,10 @@ priv fn heard_topics(mut e: Engine, mut src: Source, body: [u8], now: Now) needs
     for _i in 0..n {
         let k = Copy {
             name: text(mut r)?, uid: text(mut r)?, corr: 0, stuck: false, goal: .None, end: 0,
-            config: bloodstream.StreamConfig {
-                retain_bytes: r.u64_le() ?? fail bad(), retain_ms: r.u64_le() ?? fail bad(),
-                segment_bytes: r.u64_le() ?? fail bad(), dedupe_ms: r.u64_le() ?? fail bad(),
-            },
+            config: take_stream_config(mut r)?,
         }
-        if !bloodstream.is_name(k.name) || !has_sane_times(k.config) { fail bad() }
-        for old in src.copies { if old.uid == k.uid { k.goal = old.goal; k.end = old.end; k.corr = old.corr; k.stuck = old.stuck && old.corr != 0 } }
+        if !bloodstream.is_name(k.name) && (k.name != ROSTER || e.cluster_open) { fail bad() }
+        for old in src.copies { if old.uid == k.uid { k.goal = old.goal; k.end = old.end; k.corr = old.corr; k.again = old.again; k.stuck = old.stuck && old.corr != 0 } }
         copies.push(move k)
     }
     src.copies = copies
@@ -349,9 +366,15 @@ priv fn set_aside(mut e: Engine, i: u64, now: Now) needs { std.sys.Fs, std.sys.S
     let dir = t.stream.dir.clone()
     let name = t.stream.name.clone()
     t.stream.close()
-    std.sys.Fs.make_dir_all("${e.dir}/removed")?
-    std.sys.Fs.rename(dir, "${e.dir}/removed/${now.wall / 1_000_000}-$name")?
-    log(.Info, "stream $name was deleted on the primary. Its copy stays in ${e.dir}/removed for a day")
+    put_away(e.dir, dir, name, now.wall)?
+    log(.Info, "stream $name was deleted on the primary, or is copied again. The old files stay in ${e.dir}/removed for a day")
+}
+
+/// Moves the files of stream `name` from `dir` to `removed`. The name there begins with the time in
+/// seconds. The rest of it makes it unique, because a stream can go twice in one second.
+priv fn put_away(top: str, dir: str, name: str, wall: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$top/removed")?
+    std.sys.Fs.rename(dir, "$top/removed/${wall / 1_000_000}-${wall % 1_000_000}-$name")?
 }
 
 /// Deletes what has been in `removed` for a day.

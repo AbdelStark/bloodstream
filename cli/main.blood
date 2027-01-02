@@ -7,7 +7,7 @@ priv fn problem(text: str) -> Problem { Problem { text: text.clone() } }
 
 /// Runs `bloodstream`. Exits with 0, with 1 if the command failed, or with 2 if it was called wrongly.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let c = cli.parse<Command>(std.os.args()) catch {
             u => {
                 if u.code == 0 { let _ = print(u.message); return 0 }
@@ -23,7 +23,7 @@ pub fn main() -> u8 {
 }
 
 priv fn dispatch(move command: Command)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.tasks.Tasks }
     fails { Problem, bloodstream.client.Failure }
 {
     match move command {
@@ -74,7 +74,7 @@ priv fn dispatch(move command: Command)
         .Backup(a) => {
             bloodstream.server.serve(bloodstream.server.Options {
                 dir: a.dir.clone(), address: std.sys.SocketAddr.parse("127.0.0.1:0") ?? fail problem("address"),
-                follow: a.remote.server.clone(), follow_token: token_of(a.remote.token), once: true,
+                follow: primary_among(a.remote)?, follow_token: token_of(a.remote.token), once: true,
             }) catch {
                 bloodstream.server.Stopped { why } => fail Problem { text: why },
                 Problem { text } => fail Problem { text },
@@ -85,7 +85,7 @@ priv fn dispatch(move command: Command)
 }
 
 priv fn run_server(a: Serve)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.tasks.Tasks }
     fails { Problem }
 {
     let sync: bloodstream.server.Sync = match a.sync {
@@ -93,6 +93,7 @@ priv fn run_server(a: Serve)
         _ => fail problem("--sync is always, interval or never"),
     }
     bloodstream.server.serve(bloodstream.server.Options {
+        cluster: membership_of(a)?,
         dir: a.dir.clone(), address: address_of(a.listen)?, sync, token: token_of(a.token),
         token_file: a.tokens.clone(), follow: a.follow.clone(), follow_token: std.sys.Env.var("BLOODSTREAM_FOLLOW_TOKEN") ?? "",
         replicas: a.replicas, max_connections: a.max_connections, once: false,
@@ -102,6 +103,23 @@ priv fn run_server(a: Serve)
         bloodstream.server.Stopped { why } => fail Problem { text: why },
         Problem { text } => fail Problem { text },
     }
+}
+
+priv fn membership_of(a: Serve) -> Option<bloodstream.server.Membership> fails { Problem } {
+    if a.cluster.is_empty() {
+        if !a.node.is_empty() { fail problem("--node needs --cluster") }
+        return .None
+    }
+    if !a.follow.is_empty() || a.replicas != 0 { fail problem("--cluster does the work of --follow and --replicas") }
+    if a.sync != "always" { fail problem("a member of a cluster always flushes: --sync always") }
+    if a.election_ms < 100 || a.election_ms > 60_000 { fail problem("--election-ms is 100 to 60000") }
+    let members: Vec<bloodstream.server.Member> = []
+    for part in a.cluster.split(",") {
+        let at = part.split("=")
+        if at.len() != 2 { fail problem("--cluster: $part is not name=host:port") }
+        members.push(bloodstream.server.Member { name: "${at[0]}", address: "${at[1]}" })
+    }
+    .Some(bloodstream.server.Membership { me: a.node.clone(), members, patience_ms: a.election_ms })
 }
 
 /// An entry of the token file.
@@ -142,6 +160,20 @@ priv fn dial(r: Remote) -> bloodstream.client.Client needs { std.sys.Net, std.sy
     let list: Vec<std.sys.SocketAddr> = []
     for a in r.server.split(",") { list.push(address_of(a)?) }
     bloodstream.client.connect_any(list, token_of(r.token))?
+}
+
+/// The address of the primary, which alone can be copied. A single address is taken as it is.
+priv fn primary_among(r: Remote) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Env } fails { Problem } {
+    if !r.server.contains(",") { return r.server.clone() }
+    for a in r.server.split(",") {
+        let c: Option<bloodstream.client.Client> = try bloodstream.client.connect(address_of(a)?, token_of(r.token))
+        if move c is .Some(held) {
+            let found = !held.follower
+            held.close()
+            if found { return "$a" }
+        }
+    }
+    fail problem("none of ${r.server} is a primary that answers")
 }
 
 /// Writes to standard output. Answers whether anybody still reads it.

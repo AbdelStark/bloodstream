@@ -3,7 +3,7 @@ namespace bloodstream.cli
 
 /// Event streaming for agents.
 @derive(cli.Command)
-@cli.Command(name: "bloodstream", version: "0.1.1", about: "Event streaming for agents: one durable log, work queues and forkable histories")
+@cli.Command(name: "bloodstream", version: "0.2.0", about: "Event streaming for agents: one durable log, work queues and forkable histories")
 pub enum Command {
     /// Run the server.
     Serve(Serve)
@@ -66,6 +66,12 @@ pub struct Serve {
     pub follow: str
     @cli.Command(help: "followers that must have a message on their disks before it is confirmed", default: "0")
     pub replicas: u64
+    @cli.Command(help: "members of a cluster that chooses its primary itself: name=host:port for each, separated by commas, the same list on all of them. The token for the others is in the environment variable BLOODSTREAM_FOLLOW_TOKEN", default: "")
+    pub cluster: str
+    @cli.Command(help: "name of this member", default: "")
+    pub node: str
+    @cli.Command(help: "silence of the primary, in milliseconds, after which the others choose a new one", default: "1000")
+    pub election_ms: u64
     @cli.Command(help: "address for /metrics, /healthz and /readyz; off without it", default: "")
     pub metrics: str
     @cli.Command(help: "most clients at the same time", default: "4096")
