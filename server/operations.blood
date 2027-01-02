@@ -262,12 +262,15 @@ pub fn Stream.fork(mut s: Stream, from: [u8], at: u64, to: [u8]) -> u64
     seq
 }
 
+/// The longest lease and the longest delay of a retry: a year.
+priv const MAX_DELAY_MS: u64 = 31_536_000_000
+
 /// Creates consumer `name`, which starts with message `start`.
 pub fn Stream.create_consumer(mut s: Stream, name: str, move config: bloodstream.ConsumerConfig, start: u64) fails { Refused } {
     if !bloodstream.is_name(name) { fail refuse(.BadRequest, "not a consumer name") }
     if s.consumers.contains_str(name) { fail refuse(.Exists, "consumer") }
     if !bloodstream.is_filter(config.filter) { fail refuse(.BadRequest, "not a filter") }
-    if config.lease_ms == 0 || config.max_inflight == 0 || config.max_inflight > bloodstream.MAX_INFLIGHT {
+    if config.lease_ms == 0 || config.lease_ms > MAX_DELAY_MS || config.max_inflight == 0 || config.max_inflight > bloodstream.MAX_INFLIGHT {
         fail refuse(.BadRequest, "consumer limits")
     }
     log_event(mut s, name, .Create { config: move config, cursor: start }, false)
@@ -359,7 +362,7 @@ pub fn Stream.pull(mut s: Stream, name: str, max: u64, max_bytes: u64, now_ms: u
     }
     let lease = s.next_lease
     s.next_lease += 1
-    let deadline = now_ms + lease_ms
+    let deadline = now_ms.saturating_add(lease_ms)
     log_event(mut s, name, .Deliver { lease, deadline, cursor, items }, false)
     Pulled { lease, deadline, attempts, more }
 }
@@ -383,7 +386,7 @@ priv fn bury(mut s: Stream, name: str, r: bloodstream.Record, b: [u8]) {
 pub fn Stream.settle(mut s: Stream, name: str, verb: u8, arg: u64, leases: Vec<Lease>, now_ms: u64, mut out: std.bytes.Bytes) fails { Refused } {
     let .Some(i) = s.consumers.index_of_str_opt(name) else { fail refuse(.NotFound, "consumer") }
     if verb == 0 || verb > bloodstream.SETTLE_EXTEND { fail refuse(.BadRequest, "not a way to settle") }
-    if arg > 31_536_000_000 { fail refuse(.BadRequest, "delay") }
+    if arg > MAX_DELAY_MS { fail refuse(.BadRequest, "delay") }
     let held: Vec<u64> = []
     for l in leases {
         match s.consumers.values_view()[i].verdict(l.seq, l.lease) {

@@ -25,5 +25,12 @@ priv fn read_config(dir: str) -> (bloodstream.StreamConfig, str) needs { std.sys
     }
     let f: ConfigFile = std.json.decode(text) catch { _ => fail Damaged { what: "$path: not a stream configuration" } }
     if f.format != 1 { fail Damaged { what: "$path: format ${f.format} is not supported" } }
-    (bloodstream.StreamConfig { retain_bytes: f.retain_bytes, retain_ms: f.retain_ms, segment_bytes: f.segment_bytes, dedupe_ms: f.dedupe_ms }, f.uid)
+    let c = bloodstream.StreamConfig { retain_bytes: f.retain_bytes, retain_ms: f.retain_ms, segment_bytes: f.segment_bytes, dedupe_ms: f.dedupe_ms }
+    if !has_sane_times(c) { fail Damaged { what: "$path: limits out of range" } }
+    (c, f.uid)
+}
+
+/// Ids are remembered for a day at most, and messages are kept for a hundred years.
+priv fn has_sane_times(c: bloodstream.StreamConfig) -> bool {
+    c.dedupe_ms <= 86_400_000 && c.retain_ms <= 3_153_600_000_000
 }

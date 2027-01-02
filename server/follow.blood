@@ -324,7 +324,7 @@ priv fn heard_topics(mut e: Engine, mut src: Source, body: [u8], now: Now) needs
                 segment_bytes: r.u64_le() ?? fail bad(), dedupe_ms: r.u64_le() ?? fail bad(),
             },
         }
-        if !bloodstream.is_name(k.name) { fail bad() }
+        if !bloodstream.is_name(k.name) || !has_sane_times(k.config) { fail bad() }
         for old in src.copies { if old.uid == k.uid { k.goal = old.goal; k.end = old.end; k.corr = old.corr; k.stuck = old.stuck && old.corr != 0 } }
         copies.push(move k)
     }

@@ -167,6 +167,20 @@ def test_work_queue():
         assert [m.payload for m in c.fetch("a", filter="result.1").messages] == [b"good"]
 
 
+def test_extreme_limits():
+    """No number in a request may stop the server."""
+    with Server() as s, s.client() as c:
+        c.create_stream("a")
+        c.publish("a", "x", b"1")
+        for ms in (0, 31_536_000_001, 2**63, 2**64 - 1):
+            refused("bad request", c.create_consumer, "a", "w", lease_ms=ms)
+        c.create_consumer("a", "w", lease_ms=31_536_000_000)
+        assert c.pull("a", "w").messages[0].payload == b"1"
+        for field in ("retain_ms", "dedupe_ms"):
+            refused("bad request", c.create_stream, "b", **{field: 2**64 - 1})
+        assert s.process.poll() is None
+
+
 def test_dead_letters():
     with Server() as s, s.client() as c:
         c.create_stream("a")

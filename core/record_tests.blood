@@ -52,3 +52,13 @@ test "zeros and noise are not records" (seed: u64, mut t: std.Tape) {
     for _i in 0..64 { b.push_byte(t.pick(256).to_u8()) }
     if parse(b, 0) is .Whole(r) { assert !r.intact(b) }
 }
+
+test "numbers that a sum could overflow are not a record" {
+    for big in [NUMBER_END, std.u64.MAX] {
+        for s in [Stamp { seq: big, time: 2, prev: 3 }, Stamp { seq: 1, time: big, prev: 3 }, Stamp { seq: 1, time: 2, prev: big }] {
+            let b = std.bytes.Bytes.new()
+            let _ = push_record(mut b, s, "a", "", "payload")
+            assert parse(b, 0) is .Bad
+        }
+    }
+}

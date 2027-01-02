@@ -62,6 +62,10 @@ pub enum Parsed {
     Bad
 }
 
+/// Sequence numbers, times, leases and addresses are smaller than this. A limit can be added to one
+/// that came from the disk or from another server without an overflow.
+pub const NUMBER_END: u64 = 9_223_372_036_854_775_808
+
 /// Reads the record at `at`, checking its shape but not its checksum.
 pub fn parse(b: [u8], at: u64) -> Parsed {
     let have = b.len() - at
@@ -77,12 +81,11 @@ pub fn parse(b: [u8], at: u64) -> Parsed {
     if kind == 0 || kind > KIND_FORK || flags > FLAG_MORE || word >> 48 != 0 { return .Bad }
     if HEADER_LEN + subject_len + id_len > len { return .Bad }
     if have < len { return .Short { need: len } }
-    .Whole(Record {
-        at, len, kind, flags, subject_len, id_len,
-        seq: std.bytes.load_u64_le(b, at + 8),
-        time: std.bytes.load_u64_le(b, at + 16),
-        prev: std.bytes.load_u64_le(b, at + 24),
-    })
+    let seq = std.bytes.load_u64_le(b, at + 8)
+    let time = std.bytes.load_u64_le(b, at + 16)
+    let prev = std.bytes.load_u64_le(b, at + 24)
+    if (seq | time | prev) >= NUMBER_END { return .Bad }
+    .Whole(Record { at, len, kind, flags, subject_len, id_len, seq, time, prev })
 }
 
 /// Whether the checksum of `r`, parsed from `b`, holds.
