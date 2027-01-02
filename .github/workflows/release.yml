@@ -47,8 +47,8 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends musl-dev lld
+          sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
+          sudo apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends musl-dev lld
       - run: tools/release.sh "${VERSION#v}"
       - if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

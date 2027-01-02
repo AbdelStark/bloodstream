@@ -154,6 +154,7 @@ pub struct Engine {
     priv next_note: u64
     /// The second in which a refusal for lack of permission was last written to the log.
     priv denied_at: u64
+    priv round: Round
 }
 
 /// What a server allows itself.
@@ -211,7 +212,7 @@ pub fn open_engine(move o: Setup, now: u64, mono: u64 = 0) -> Engine
     let e = Engine {
         dir: dir.clone(), sync, grants: o.grants, topics: [], damaged: [], next_id: 1, orphans: [], watchers: [], version: now,
         replicas: o.replicas, limits: o.limits, lineage,
-        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0,
+        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0, round: Round {},
     }
     if e.cluster is .Some(c) { e.lineage.id = c.file.id.clone() }
     for d in std.sys.Fs.list("$dir/streams")? {
@@ -562,9 +563,21 @@ priv fn park(mut t: Topic, mut c: Conn, slot: u64, corr: u32, until: u64, move w
     t.waiters.push(Waiter { slot, gen: c.gen, corr, until, want: move want })
 }
 
-/// Commits what the round wrote and answers the requests that can be answered now. Answers the
-/// monotonic time in milliseconds at which there is more to do, `now.mono` for at once.
-pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+/// What a round has begun and not ended.
+priv struct Round {
+    open: bool = false
+    /// Topics with something to do, and when there is more.
+    due: Vec<u64> = []
+    next: u64 = std.u64.MAX
+    /// Files to flush, and whose they are.
+    files: Vec<i32> = []
+    owners: Vec<u64> = []
+}
+
+/// Writes what the round has to commit, and does not wait for the disk. Answers whether a connection
+/// has something that may be sent before `settle_round`: the primary of a cluster sends its log to the
+/// others while its own disk is at work.
+pub fn Engine.begin_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     land(mut e, mut conns)
     let next = steer(mut e, mut conns, now)
     for w in move std.mem.take(mut e.orphans) {
@@ -580,7 +593,21 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
     for i in 0..e.topics.len() {
         if e.topics[i].stir || e.topics[i].wake <= now.mono { due.push(i) } else { next = std.num.min(next, e.topics[i].wake) }
     }
-    commit_topics(mut e.topics, due, mut conns)
+    let (files, owners) = write_topics(mut e.topics, due, mut conns)
+    let early = false
+    if e.leads() {
+        for i in owners { if answer_members(mut e.topics[i], mut conns, now) { early = true } }
+    }
+    e.round = Round { open: true, due, next, files, owners }
+    early
+}
+
+/// Commits what the round wrote and answers the requests that can be answered now. Answers the
+/// monotonic time in milliseconds at which there is more to do, `now.mono` for at once.
+pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if !e.round.open { let _ = e.begin_round(mut conns, now) }
+    let Round { due, next, files, owners, .. } = std.mem.replace(mut e.round, Round {})
+    flush_topics(mut e.topics, due, files, owners, mut conns)
     let ends: Vec<u64> = []
     for i in due {
         let n = answer(mut e.topics[i], mut conns, now, e.cluster is .Some(_))
@@ -588,7 +615,8 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
         ends.push(e.topics[i].stream.local_end())
     }
     // Leases that were handed out, and dead letters.
-    commit_topics(mut e.topics, due, mut conns)
+    let (more, whose) = write_topics(mut e.topics, due, mut conns)
+    flush_topics(mut e.topics, due, more, whose, mut conns)
     for k in 0..due.len() {
         let i = due[k]
         if e.topics[i].stream.local_end() != ends[k] {
@@ -599,6 +627,27 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
     }
     for c in mut conns { release(mut c, e.topics) }
     next
+}
+
+/// Answers the members that wait for more of `t`, which was written and is not flushed yet.
+priv fn answer_members(mut t: Topic, mut conns: Vec<Conn>, now: Now) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if t.stream.failed { return false }
+    t.stream.advance()
+    let members: Vec<Waiter> = []
+    let others: Vec<Waiter> = []
+    for w in move std.mem.take(mut t.waiters) { if w.want is .Copy { .. } { members.push(move w) } else { others.push(move w) } }
+    let slots: Vec<u64> = [w.slot for w in members]
+    t.waiters = move members
+    let _ = answer(mut t, mut conns, now, true)
+    t.waiters.append_move(others)
+    t.stir = true
+    let any = false
+    for s in slots {
+        // Nothing else waits on the connection of a member, and if something does, it waits for the flush.
+        if s >= conns.len() || !conns[s].wrote.is_empty() || !conns[s].holds.is_empty() { continue }
+        if conns[s].out.len() > conns[s].safe { conns[s].safe = conns[s].out.len(); any = true }
+    }
+    any
 }
 
 /// Flushes the copies that arrived in this round, all at the same time. The next request of a follower
@@ -644,9 +693,10 @@ priv fn is_met(h: Hold, topics: Vec<Topic>) -> bool {
     true
 }
 
-/// Commits the topics at `due`. All files are written first and then flushed at the same time, so that
-/// a round with many streams does not wait for one flush after the other.
-priv fn commit_topics(mut topics: Vec<Topic>, due: Vec<u64>, mut conns: Vec<Conn>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+/// Writes the new records of the topics at `due` to their files. Answers the files to flush before
+/// `flush_topics`, and whose they are. All are written first and then flushed at the same time, so
+/// that a round with many streams does not wait for one flush after the other.
+priv fn write_topics(mut topics: Vec<Topic>, due: Vec<u64>, mut conns: Vec<Conn>) -> (Vec<i32>, Vec<u64>) needs { std.sys.Fs, std.sys.Stdio } {
     let files: Vec<i32> = []
     let owners: Vec<u64> = []
     for i in due {
@@ -655,6 +705,10 @@ priv fn commit_topics(mut topics: Vec<Topic>, due: Vec<u64>, mut conns: Vec<Conn
         if done is .Err(err) { fail_topic(mut topics[i], mut conns, err); continue }
         if topics[i].stream.must_wait() { files.push(topics[i].stream.active); owners.push(i) }
     }
+    (files, owners)
+}
+
+priv fn flush_topics(mut topics: Vec<Topic>, due: Vec<u64>, files: Vec<i32>, owners: Vec<u64>, mut conns: Vec<Conn>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let results = sync_files(files)
     for k in 0..owners.len() {
         if results[k] is .Some(err) { fail_topic(mut topics[owners[k]], mut conns, err) }

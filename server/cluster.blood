@@ -174,6 +174,9 @@ priv fn Cluster.pause(mut c: Cluster) -> u64 {
 
 priv fn Cluster.majority(c: Cluster) -> u64 { c.file.members.len() / 2 + 1 }
 
+/// Whether this server is the primary of a cluster.
+pub fn Engine.leads(e: Engine) -> bool { if e.cluster is .Some(c) { c.part == .Primary } else { false } }
+
 /// Whether this server is a member of a cluster.
 pub fn Engine.is_clustered(e: Engine) -> bool { e.cluster is .Some(_) }
 
@@ -530,25 +533,29 @@ priv fn confirm_from(mut e: Engine, i: u64, need: u64) {
 
 /// Shows readers what `need` followers have, beginning with the record that began our term.
 priv fn confirm_topic(mut t: Topic, need: u64, roster: u64) {
-    if t.listed > roster { return }
+    if t.listed > roster || t.stream.failed { return }
     let have: Vec<u64> = [a.addr for a in t.acks if a.counts]
     if have.len() < need { return }
     have.sort()
-    let addr = have[have.len() - need]
+    // This server counts as one of the majority, so its own flush counts too.
+    let addr = std.num.min(have[have.len() - need], t.stream.shippable())
     let before = t.stream.seen.addr
     if addr >= t.begun { t.stream.confirm(addr) }
     if t.stream.seen.addr != before { t.stir = true }
 }
 
-/// Appends the next piece for a member. Answers whether there was one, or news about what is confirmed.
+/// Appends the next piece for a member. It can have what this server is still flushing: the member
+/// keeps it under the same term, and it is confirmed only after both flushes. Answers whether there was
+/// one, or news about what is confirmed.
 priv fn copy_reply(mut s: Stream, addr: u64, max_bytes: u64, commit: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
     out.push_byte(COPY_PIECE)
     let at = out.len()
+    let end = if s.sync == .Always { s.local_end() } else { s.shippable() }
     out.push_u64_le(0)
     out.push_u64_le(0)
-    out.push_u64_le(s.shippable())
+    out.push_u64_le(end)
     out.push_u64_le(s.seen.addr)
-    let p = s.ship(addr, max_bytes, s.shippable(), mut out)?
+    let p = s.ship(addr, max_bytes, end, mut out)?
     out.put_u64_le(at, p.base)
     out.put_u64_le(at + 8, p.addr)
     out.len() > at + 32 || s.seen.addr > commit

@@ -265,7 +265,13 @@ priv fn run(mut l: Loop, mut e: Engine, o: Options, names: Names, listener: i32,
             }
         }
         for i in 0..l.conns.len() { if l.conns[i].held { serve_one(mut l, i, mut e, now) } }
-        // Nothing is sent before this point: an answer must not overtake the commit it speaks of.
+        // The log for the other members of a cluster may leave now. Nothing else is sent before the flush:
+        // an answer must not overtake the commit it speaks of.
+        if e.begin_round(mut l.conns, now) {
+            for i in 0..l.conns.len() {
+                if l.conns[i].fd >= 0 && !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].safe > l.conns[i].sent { send(mut l, i) }
+            }
+        }
         wake = e.settle_round(mut l.conns, now)
         for i in 0..l.conns.len() {
             if l.conns[i].fd < 0 { continue }
