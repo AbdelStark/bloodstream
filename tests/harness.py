@@ -18,10 +18,10 @@ PROGRAM = sys.argv[1]
 
 
 class Server:
-    def __init__(self, *args, env=None, file_limit=None, prepare=None):
+    def __init__(self, *args, env=None, file_limit=None, files=None, prepare=None):
         self.dir = tempfile.TemporaryDirectory(prefix="bloodstream-")
         self.args, self.env = args, env
-        self.port = 0
+        self.port, self.files = 0, files
         if prepare:
             prepare(self.dir.name)
         self.start(file_limit)
@@ -30,6 +30,8 @@ class Server:
         def limit():
             # A limit for files is how these tests make writes fail.
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            if self.files:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (self.files, self.files))
             if file_limit:
                 resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, resource.RLIM_INFINITY))
 
@@ -63,6 +65,11 @@ class Server:
     def memory(self):
         """Resident memory in kB."""
         return int(subprocess.run(["ps", "-o", "rss=", "-p", str(self.process.pid)], capture_output=True, text=True, check=True).stdout)
+
+    def cpu(self):
+        """Seconds of processor time so far, on Linux."""
+        with open(f"/proc/{self.process.pid}/stat") as f:
+            return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
 
     def stop(self, sig=signal.SIGTERM):
         self.process.send_signal(sig)

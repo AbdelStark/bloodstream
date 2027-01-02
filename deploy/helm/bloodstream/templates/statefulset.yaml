@@ -84,6 +84,8 @@ spec:
             - --cluster={{ include "bloodstream.cluster" . }}
             - --election-ms={{ .Values.server.electionMs }}
             - --max-connections={{ .Values.server.maxConnections }}
+            - --max-buffers={{ .Values.server.maxBuffers | int64 }}
+            - --idle-seconds={{ .Values.server.idleSeconds | int64 }}
             - --max-streams={{ .Values.server.maxStreams }}
             - --max-bytes={{ include "bloodstream.maxBytes" . }}
             {{- if .Values.auth.existingSecret }}

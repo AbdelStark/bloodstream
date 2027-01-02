@@ -72,6 +72,13 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} turns clients away, or is about to."
           runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#too-many-connections
+      - alert: BloodstreamClientsDropped
+        expr: increase(bloodstream_connections_dropped_total[10m]) > 20
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} disconnected more than 20 clients in 10 minutes."
+          description: They were stuck or idle, or held more memory than --max-buffers allows. The log says which.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#clients-are-disconnected
       - alert: BloodstreamPermissionDenied
         expr: increase(bloodstream_requests_denied_total[10m]) > 20
         labels: { severity: warning }

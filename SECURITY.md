@@ -7,7 +7,7 @@ What the server does:
 - It listens on localhost unless it is told otherwise, and warns when it listens elsewhere without tokens.
 - With tokens, it answers nothing but `HELLO` until a good one has come, takes at most 1024 bytes in a request until then, and hangs up after 10 seconds.
 - A token has a [role](docs/operations.md#tokens) and a list of streams. The server keeps the SHA-256 of each token and compares in constant time at the level of the source. Tokens made by `bloodstream token` are 256 random bits.
-- It limits the connections, the streams and, if told so, the bytes on the disk.
+- It limits the connections, the memory that they hold, the streams and, if told so, the bytes on the disk. A client that is stuck for a minute is disconnected.
 - It treats everything from the network and from the disk as untrusted, also what a follower gets from its primary.
 
 What it does not do:

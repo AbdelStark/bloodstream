@@ -352,6 +352,98 @@ def test_slow_reader():
         raw.close()
 
 
+def test_memory_of_connections():
+    """Many clients that hold much cannot use up the memory, and those that behave do not notice."""
+    with Server("--max-buffers", "67108864", "--metrics", "127.0.0.1:0") as s, s.client() as c:
+        c.create_stream("a")
+        for _ in range(20):
+            c.publish("a", "t", bytes(1_000_000))
+        ask = struct.pack("<IIB", 5 + 2 + 9 + 8 + 2, 1, 6) + b"\x01a" + struct.pack("<BQII", 0, 1, 8_000_000, 0) + b"\x01>"
+        half = struct.pack("<IIB", 16_000_000, 1, 2) + bytes(12_000_000)
+
+        def crowd(what):
+            out = []
+            for _ in range(40):
+                raw = socket.create_connection(("127.0.0.1", s.port), timeout=0.5)
+                try:
+                    raw.sendall(what)
+                except OSError:
+                    pass
+                out.append(raw)
+            return out
+
+        for what in (ask * 20, half):
+            others = crowd(what)
+            began = time.monotonic()
+            for _ in range(20):
+                c.publish("a", "t", b"x")
+            assert time.monotonic() - began < 1
+            # A page is shorter when memory is scarce, and nothing is missing.
+            at, n = 1, 0
+            while at <= c.info("a")["streams"][0]["last_seq"]:
+                got = c.fetch("a", at, max_bytes=8_000_000)
+                assert got.next > at
+                n, at = n + len(got.messages), got.next
+            assert n == at - 1
+            assert s.memory() < 400_000, f"{s.memory()} KiB"
+            for raw in others:
+                raw.close()
+        text = http(s, "/metrics")[1]
+        dropped = int(text.split("\nbloodstream_connections_dropped_total ")[1].split()[0])
+        assert dropped > 0, text
+
+
+def test_idle_clients():
+    with Server("--idle-seconds", "1") as s:
+        quiet, waiting = s.client(), s.client()
+        quiet.create_stream("a")
+        # Who waits for messages is not idle.
+        assert waiting.fetch("a", wait_ms=3500).messages == []
+        try:
+            quiet.info("a")
+            raise AssertionError("an idle client was kept")
+        except bs.Lost:
+            pass
+
+
+def test_no_open_files():
+    """More clients than the system gives files for: the logs go on, and the server does not run in circles."""
+    if not os.path.exists("/proc/self/limits"):  # macOS does not say its limit there
+        return
+    with Server(files=64) as s, s.client() as c:
+        c.create_stream("a")
+
+        def crowd():
+            out = [socket.create_connection(("127.0.0.1", s.port)) for _ in range(100)]
+            c.publish("a", "t", b"x")
+            before = s.cpu()
+            time.sleep(1)
+            assert s.cpu() - before < 0.3, "the server is busy with nothing"
+            return out
+
+        first = crowd()
+        # Half of the files are kept for the logs.
+        c.create_stream("b")
+        for raw in first:
+            raw.close()
+        # Now the logs take so many that there are none for half as many clients.
+        time.sleep(0.2)
+        for n in range(64):
+            try:
+                c.create_stream(f"s{n}")
+            except bs.Refused:
+                break
+        else:
+            raise AssertionError("64 files were enough for 64 streams")
+        second = crowd()
+        assert any("cannot take new connections" in line for line in s.log), "".join(s.log)
+        for raw in second:
+            raw.close()
+        c.delete_stream("s0")
+        with until(s.client, "a new client") as d:
+            assert len(d.fetch("a").messages) == 2
+
+
 def publish_until_lost(c, size=10_000):
     """Publishes until the disk refuses. Returns what was confirmed."""
     acked = []

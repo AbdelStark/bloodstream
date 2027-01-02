@@ -80,6 +80,10 @@ pub struct Serve {
     pub metrics: str
     @cli.Command(help: "most clients at the same time", default: "4096")
     pub max_connections: u64
+    @cli.Command(help: "bytes that connections may hold together for requests and answers under way; above it those that hold the most are closed", default: "268435456")
+    pub max_buffers: u64
+    @cli.Command(help: "close connections after this many seconds without a request; 0 for never", default: "0")
+    pub idle_seconds: u64
     @cli.Command(help: "most streams", default: "1024")
     pub max_streams: u64
     @cli.Command(help: "refuse to publish above this size of all logs; 0 for no limit", default: "0")

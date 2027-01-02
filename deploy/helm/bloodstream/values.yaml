@@ -62,6 +62,11 @@ server:
   # Silence of the primary, in milliseconds, before the others choose a new one.
   electionMs: 1000
   maxConnections: 4096
+  # Bytes that connections may hold together for requests and answers under way. Above it the clients that hold
+  # the most are disconnected. Keep it below half of resources.limits.memory.
+  maxBuffers: 268435456
+  # Connections without a request for this many seconds are closed. 0 for never.
+  idleSeconds: 0
   maxStreams: 1024
   # Publishing is refused above this size of all logs, so that the disk never fills up.
   # 80 % of persistence.size if empty. 0 for no limit.

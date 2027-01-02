@@ -100,6 +100,16 @@ The same questions as for a member that does not catch up.
 1. Does a client open a connection for each message and never close it? One connection carries any number of requests.
 2. Raise `--max-connections`, and `LimitNOFILE` with it. Each costs a few kilobytes of memory.
 
+## Clients are disconnected
+
+**The server closes connections itself, and its log says why.**
+
+1. *It does not go on reading or sending.* For a minute the client took nothing of an answer, or did not finish a request. It hangs, or its machine is gone.
+2. *It holds … bytes, and --max-buffers is used up.* Many clients ask for more than they read. Ask for less at once (`max_bytes`), or raise `--max-buffers` if the machine has the memory. Compare `bloodstream_buffered_bytes` with `bloodstream_max_buffers`.
+3. *It was idle.* That is `--idle-seconds`. Clients connect again when they need to.
+
+Nothing is lost by this. A publish without an answer can be sent again with the same id.
+
 ## Permission denied
 
 **Somebody's requests are refused.** The log of the server has the name of the token, and never the token.
