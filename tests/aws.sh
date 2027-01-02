@@ -26,7 +26,7 @@ say() { echo; echo "== $*"; }
 
 if [ $# -gt 1 ]; then docker tag "$2" bs-aws; else docker build --quiet --tag bs-aws - > /dev/null <<'E2'
 FROM amazonlinux:2023
-RUN dnf install -qy systemd util-linux e2fsprogs shadow-utils tar gzip diffutils
+RUN dnf install -qy systemd systemd-udev util-linux e2fsprogs shadow-utils tar gzip diffutils
 # What the real image has and AWS answers.
 RUN printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = --name ]; then cat "/fake$2"; fi; shift; done\n' > /usr/local/bin/aws && chmod 755 /usr/local/bin/aws
 CMD ["/usr/sbin/init"]

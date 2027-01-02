@@ -39,7 +39,8 @@ $k create secret generic tokens --from-file=tokens.json="$work/tokens.json" --fr
 install() {
   helm upgrade --install bloodstream "$chart" --namespace "$space" --wait --timeout 5m --set auth.existingSecret=tokens \
     --set image.repository="${image%:*}" --set image.tag="${image##*:}" --set image.pullPolicy=Never \
-    --set persistence.size=1Gi --set persistence.whenDeleted=Delete --set resources.requests.cpu=50m "$@"
+    --set persistence.size=1Gi --set persistence.whenDeleted=Delete --set resources.requests.cpu=50m \
+    --set-json 'networkPolicy.metricsFrom=[{"ipBlock": {"cidr": "0.0.0.0/0"}}]' "$@"
 }
 say install
 install
@@ -79,7 +80,8 @@ witnessed() {
   done
   echo "the client never ended" >&2; exit 1
 }
-# The server image has no shell, so the API server fetches the metrics.
+# The server image has no shell, so the API server fetches the metrics. It is no pod, and the default of
+# networkPolicy.metricsFrom lets only pods in.
 metric() { kubectl get --raw "/api/v1/namespaces/$space/pods/$1:7434/proxy/metrics" | sed -n "s/^bloodstream_$2 //p"; }
 primary() { for n in $names; do if [ "$(metric "$n" cluster_primary)" = 1 ]; then echo "$n"; fi; done; }
 
