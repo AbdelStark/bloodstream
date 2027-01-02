@@ -80,7 +80,7 @@ say "the server of the primary is killed, and systemd brings it back"
 witness 12 & w=$!
 sleep 4
 p=$(primary)
-docker exec "bs-${p%:*}" systemctl kill --signal KILL bloodstream
+docker exec "bs-${p%:*}" systemctl kill --kill-whom main --signal KILL bloodstream
 wait $w
 ready "$net.${p#*:}"
 

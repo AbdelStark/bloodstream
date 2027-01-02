@@ -6,7 +6,7 @@ Read [AGENTS.md](AGENTS.md) for the layout, the commands and the rules. They are
 - One subject for each pull request. Commit subjects name the area: `server: share one flush between publishers`.
 - Say which commands you ran and what they printed.
 - A change of durability or replication comes with a test that fails without it, and if the crash tests should guard it, with a line in `tools/mutants.sh`.
-- A change that should make something faster comes with numbers from before and after, from the same machine.
+- A change that should make something faster comes with numbers from before and after, from the same machine. `tools/compare.py OLD NEW` makes them, and every pull request runs it against `main`.
 - Users notice it? Then it has a line in [CHANGELOG.md](CHANGELOG.md).
 
 ## Releases

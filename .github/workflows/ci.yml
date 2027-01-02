@@ -53,6 +53,24 @@ jobs:
           sudo apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends haproxy
           python3 tests/tls.py ./bloodstream
 
+  # Both builds on the same machine, in turns. The numbers are on the summary page of the run.
+  speed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+          persist-credentials: false
+      - *blood
+      - run: cd before && blood build --release bloodstream.cli.main -o ../bloodstream-before
+      - run: rm -rf before && blood build --release bloodstream.cli.main -o bloodstream
+      - shell: bash
+        run: python3 tools/compare.py bloodstream-before bloodstream | tee -a "$GITHUB_STEP_SUMMARY"
+
   typescript:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

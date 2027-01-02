@@ -4,7 +4,8 @@
     python3 witness.py SECONDS HOST:PORT,HOST:PORT,... [STREAM]
 
 It needs only the Python client, from the same directory or from `PYTHONPATH`. The token is in
-`BLOODSTREAM_TOKEN`. With the name of a stream it goes on with what is there, and leaves it there. tests/compose.sh and tests/kubernetes.sh use it."""
+`BLOODSTREAM_TOKEN`. With the name of a stream it goes on with what is there, and leaves it there.
+tests/compose.sh and tests/kubernetes.sh use it."""
 
 import os
 import sys
@@ -35,7 +36,10 @@ def client(until):
 start = last = time.monotonic()
 longest, told, c = 0.0, {}, None
 made = False
-while time.monotonic() < start + seconds:
+# A publish without an answer may be stored or not. So the last one is sent again until there is an answer,
+# also after the time is over. Otherwise one message more than was confirmed would be right, and look wrong.
+open_publish = False
+while time.monotonic() < start + seconds or open_publish:
     try:
         if c is None:
             c = client(time.monotonic() + 120)
@@ -52,7 +56,9 @@ while time.monotonic() < start + seconds:
             made, last = True, time.monotonic()
             print("publishing", flush=True)
         n = len(told)
+        open_publish = True
         told[n] = c.publish(stream, "n", str(n), id=f"n{n}")
+        open_publish = False
         now = time.monotonic()
         longest, last = max(longest, now - last), now
         time.sleep(0.001)
@@ -75,7 +81,19 @@ while len(found) < len(told):
         continue
     found += [(m.seq, bytes(m.payload).decode()) for m in got.messages]
     at = got.next
-assert found == [(told[n], str(n)) for n in range(len(told))], "what was read is not what was confirmed"
-if not kept:
-    c.delete_stream(stream)
+want = [(told[n], str(n)) for n in range(len(told))]
+if found != want:
+    at = next((i for i, (a, b) in enumerate(zip(found, want)) if a != b), min(len(found), len(want)))
+    sys.exit(f"what was read is not what was confirmed: {len(found)} read, {len(want)} confirmed, they differ at "
+             f"{at}: {found[at:at + 3]} read, {want[at:at + 3]} confirmed")
+while not kept:
+    try:
+        c.delete_stream(stream)
+        break
+    except (bs.Lost, bs.Refused, OSError) as e:
+        if getattr(e, "code", "") == "not found":
+            break
+        assert time.monotonic() < deadline, f"the stream cannot be deleted: {e}"
+        c.close()
+        c = client(deadline)
 print(f"{len(told)} messages confirmed, all there once and in order. Longest pause {longest:.2f} s", flush=True)

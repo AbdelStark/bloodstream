@@ -5,19 +5,21 @@ priv fn bench(a: Bench) needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.S
     if a.batch == 0 || a.connections == 0 || a.pipeline == 0 || a.messages == 0 { fail problem("the counts must be above 0") }
     let all = a.mode == "all"
     if !all && a.mode != "pub" && a.mode != "latency" && a.mode != "sub" && a.mode != "work" { fail problem("--mode is pub, latency, sub, work or all") }
+    if a.streams == 0 || (a.streams > 1 && a.mode != "pub") { fail problem("--streams is for --mode pub") }
+    let names: Vec<str> = if a.streams == 1 { [a.stream.clone()] } else { ["${a.stream}-$i" for i in 0..a.streams] }
     let conns: Vec<bloodstream.client.Client> = []
     for _i in 0..a.connections { conns.push(dial(a.remote)?) }
     let done = try {
-        conns[0].create_stream(a.stream, bloodstream.StreamConfig {})?
+        for s in names { conns[0].create_stream(s, bloodstream.StreamConfig {})? }
         let gone = try {
             if all || a.mode == "latency" { latency(mut conns[0], a, [draft(a.size)])? }
             let drafts: Vec<bloodstream.client.Draft> = []
             for _i in 0..a.batch { drafts.push(draft(a.size)) }
-            load(mut conns, a, drafts)?
+            load(mut conns, a, names, drafts)?
             if all || a.mode == "sub" { read_back(mut conns[0], a)? }
             if all || a.mode == "work" { work_off(mut conns[0], a)? }
         }
-        conns[0].delete_stream(a.stream)?
+        for s in names { conns[0].delete_stream(s)? }
         gone?
     }
     for c in move conns { c.close() }
@@ -48,14 +50,14 @@ priv fn latency(mut c: bloodstream.client.Client, a: Bench, one: [bloodstream.cl
 }
 
 /// Keeps `--pipeline` requests in flight on every connection until all messages are acknowledged.
-priv fn load(mut conns: Vec<bloodstream.client.Client>, a: Bench, drafts: [bloodstream.client.Draft]) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { bloodstream.client.Failure } {
+priv fn load(mut conns: Vec<bloodstream.client.Client>, a: Bench, names: Vec<str>, drafts: [bloodstream.client.Draft]) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { bloodstream.client.Failure } {
     let batches = (a.messages + a.batch - 1) / a.batch
     let sent: u64 = 0
     let began = std.sys.Clock.now()
     loop {
-        for c in mut conns {
-            while c.unanswered() < a.pipeline && sent < batches { c.send_publish(a.stream, drafts)?; sent += 1 }
-            c.flush()?
+        for i in 0..conns.len() {
+            while conns[i].unanswered() < a.pipeline && sent < batches { conns[i].send_publish(names[i % names.len()], drafts)?; sent += 1 }
+            conns[i].flush()?
         }
         let busy = false
         for c in mut conns {
