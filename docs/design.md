@@ -23,7 +23,9 @@ One thread does all the work, in rounds:
 
 Nothing is sent to a client before step 4, so an answer can never be ahead of its commit. While a flush runs, requests pile up in the sockets and share the next one. That is why there is no batching delay to set.
 
-If a commit fails, nobody can know what is on the disk. The connections that wrote to that stream in this round are closed without an answer, and the stream stays shut until the server starts again and reads what is really there.
+If a commit fails, nobody can know what is on the disk. The connections that wrote to that stream in this round are closed without an answer, and the stream is closed. Then the server does what it does after a restart: it cuts off what was never committed, reads the log back, and opens the stream again. A member of a cluster ends its process instead, because a member that does not know what it has must not vote.
+
+After a failed flush Linux can forget that the bytes in its memory are not on the disk. They can be read, and the next flush reports success without writing them. So whatever lies after the last flush that worked is written once more before it counts.
 
 ## Work queues
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import random
+import resource
 import shutil
 import signal
 import socket
@@ -351,30 +352,68 @@ def test_slow_reader():
         raw.close()
 
 
+def publish_until_lost(c, size=10_000):
+    """Publishes until the disk refuses. Returns what was confirmed."""
+    acked = []
+    try:
+        for _ in range(1000):
+            acked.append(c.publish("a", "t", bytes(size)))
+    except bs.Lost:
+        return acked
+    raise AssertionError("the limit did not work")
+
+
 def test_disk_error():
-    """When the disk refuses, nobody is told that it worked, and the stream stays shut until a restart."""
-    with Server(file_limit=200_000) as s:
-        acked = []
-        with s.client() as c, s.client() as d:
+    """When the disk refuses, nobody is told that it worked. When there is room again, the stream goes on."""
+    with Server(file_limit=200_000) as s, s.client() as d:
+        with s.client() as c:
             c.create_stream("a")
             c.create_stream("b")
+            c.create_consumer("a", "w")
+            acked = publish_until_lost(c)
+        assert 5 < len(acked) < 30
+        # Another stream does not notice.
+        assert d.publish("b", "t") == 1
+        # The server opens the stream again by itself, and as long as there is no room it closes it again.
+        until(lambda: not d.info("a")["streams"][0]["failed"], "the stream is open")
+        assert [m.seq for m in everything(d)] == acked
+        with s.client() as c:
             try:
-                for i in range(100):
-                    acked.append(c.publish("a", "t", bytes(10_000)))
+                c.publish("a", "t", bytes(20_000))
                 raise AssertionError("the limit did not work")
-            except bs.Lost:
+            except (bs.Lost, bs.Refused):
                 pass
-            assert 5 < len(acked) < 30
-            refused("storage failure", d.publish, "a", "t")
-            refused("storage failure", d.fetch, "a")
-            assert d.publish("b", "t") == 1
-            assert d.info("a")["streams"][0]["failed"]
+        refused("storage failure", d.fetch, "a")
+        refused("storage failure", d.publish, "a", "t")
+        make_room(s)
+
+        def goes_on():
+            with s.client() as c:
+                return c.publish("a", "t", b"", id="after") == acked[-1] + 1 and len(c.pull("a", "w", max=99).messages) == len(acked) + 1
+
+        until(goes_on, "room")
         s.stop()
         s.start()
         with s.client() as c:
-            found = [m.seq for m in c.fetch("a", max_bytes=1 << 22).messages]
-            assert found[: len(acked)] == acked, (found, acked)
-            assert c.publish("a", "t") > acked[-1]
+            assert [m.seq for m in everything(c)] == [*acked, acked[-1] + 1]
+
+
+def test_follower_with_a_full_disk():
+    with Server() as s, s.client() as c, follower_of(s, file_limit=200_000) as t:
+        c.create_stream("a")
+        for _ in range(40):
+            c.publish("a", "t", bytes(10_000))
+        until(lambda: any("stays closed" in x or "closed until" in x or "copying stopped" in x for x in t.log), "trouble")
+        make_room(t)
+        until(lambda: same_files(s, t), "the same files", 20)
+
+
+def make_room(s):
+    if not hasattr(resource, "prlimit"):  # macOS
+        s.stop()
+        s.start()
+        return
+    resource.prlimit(s.process.pid, resource.RLIMIT_FSIZE, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
 
 
 def test_only_one_server():

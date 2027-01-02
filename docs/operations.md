@@ -202,7 +202,7 @@ Memory: about 115 bytes for each subject with a message in the log, about 105 by
 
 ## When something is wrong
 
-**The disk is full, or a write fails.** The stream is shut, connections that wrote to it are closed, and the other streams go on. Make room and restart the server. It reads back what is really on the disk. Nothing that was confirmed is missing.
+**The disk is full, or a write fails.** The stream is closed, connections that wrote to it are closed without an answer, and the other streams go on. The server reads back what the disk really has and opens the stream again, and tries this every 5 seconds. So make room, and it goes on by itself. Nothing that was confirmed is missing. A member of a cluster ends its process instead, and another one leads while it is away. `--max-bytes` keeps it from coming to this.
 
 **The log says `dropped … bytes after the last whole commit`.** The server was killed while it wrote. Those bytes were never confirmed. They are kept in a `.torn` file next to the segment, which you can delete.
 

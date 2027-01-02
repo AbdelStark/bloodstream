@@ -395,3 +395,38 @@ test "limits that would overflow are refused" {
         assert !opened
     }
 }
+
+/// Counts the bytes that are written to open files.
+priv layer CountingFs(move written: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.write_at(fd, at, bytes)?
+        std.sync.Shared.with_mutex<u64, ()>(written, |mut w: u64| { w += n })
+        n
+    }
+    ..
+}
+
+test "what may not be on the disk after a failed flush is written again" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let written = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex<u64>(move written)
+        let s = open_new(bloodstream.StreamConfig {})?
+        let _ = put(mut s, [Out { subject: "a", payload: "1" }])?
+        s.commit()?
+        let flushed = s.local_end()
+        let _ = put(mut s, [Out { subject: "a", payload: "2" }, Out { subject: "a", payload: "3" }])?
+        // The write works and the flush does not, and the process ends.
+        s.begin_commit()?
+        s.close()
+        let counter = written.share()
+        provide { CountingFs(move counter) } {
+            let again = open_stream("/d/s", "s", .Always, NOW)?
+            assert all(mut again, 1, ">", 100_000)?.contains("3 a 3")
+            let end = again.local_end()
+            assert end > flushed
+            // The records, and the note of 12 bytes.
+            assert std.sync.Shared.with_mutex<u64, u64>(written, |mut w: u64| w) == end - flushed + 12
+            again.close()
+        }
+    }
+}

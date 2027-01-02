@@ -28,7 +28,7 @@ A primary needs a majority: 2 of 3, or 3 of 5. `/readyz` of each member says wha
 **In a cluster the stream goes on, if the member is a follower. On a single server nobody can use this stream, and the others go on.**
 
 1. The log of the server names the file and the reason.
-2. A write failed: look at the disk and its free space, and restart the server. It reads back what is really there.
+2. A write failed: look at the disk and its free space, and make room. The server opens the stream again within seconds. Errors of the disk itself do not go away: replace it.
 3. The files are damaged: a member of a cluster copies the stream again by itself at its next start. For a single server see [operations](operations.md#when-something-is-wrong). Do not delete anything before you have a copy.
 4. Damage without a power failure means that a disk is going bad. Replace it.
 

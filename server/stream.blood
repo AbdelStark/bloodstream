@@ -202,10 +202,35 @@ pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
     s.tail_addr = s.segments[s.segments.len() - 1].end()
     s.seen = Place { seq: s.next_seq - 1, addr: s.tail_addr }
     // The server may have died between a write and its flush.
+    write_again(s, safe)?
     sync_file(s.active)?
     s.mark = open_file("$dir/$FLUSHED", .ReadWriteCreate)?
     note_flushed(mut s)
     s
+}
+
+/// Writes the end of the log, from address `safe` on, over itself. After a flush that failed the
+/// system can hold bytes in memory that are not on the disk, and not know it any more: reading shows
+/// them, and the next flush has nothing to do. Only bytes that are written again are flushed again.
+priv fn write_again(s: Stream, safe: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last = s.segments.len() - 1
+    let pos = if safe > s.segments[last].base { safe - s.segments[last].base } else { 0 }
+    let b = std.bytes.Bytes.new()
+    while pos < s.segments[last].len {
+        b.clear()
+        let n = read_file(s.active, pos, std.num.min(CHUNK, s.segments[last].len - pos), mut b)?
+        if n == 0 { return }
+        write_file(s.active, pos, b)?
+        pos += n
+    }
+}
+
+/// Opens a stream again whose write or flush failed, as a restart of the server would. What was not
+/// committed is cut off first, so that this needs no room on a full disk.
+pub fn reopen_stream(mut s: Stream, now: u64) -> Stream needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged } {
+    let last = s.segments.len() - 1
+    if s.active >= 0 { truncate_file(s.active, s.segments[last].len)? }
+    open_stream(s.dir, s.name, s.sync, now)?
 }
 
 /// Loads the segment at `base`. `end` is where the next one starts, or 0 for the last one.
@@ -233,12 +258,13 @@ priv fn load_segment(mut s: Stream, base: u64, end: u64, safe: u64, now: u64) ne
             fail Damaged { what: "$path: damaged at byte $good. What follows was stored once, up to address $safe. Nothing was changed" }
         }
         if good < size {
-            // Cut off in the middle of a commit that nobody was told about. Keep the bytes aside.
+            // Cut off in the middle of a commit that nobody was told about. Keep the bytes aside if there is
+            // room: a full disk must not keep the server from starting.
             let torn = std.bytes.Bytes.new()
             let _ = read_file(fd, good, size - good, mut torn)?
             s.torn = size - good
             let at = base + good
-            std.sys.Fs.write_durable("$path.$at.torn", torn, .Stable)?
+            std.sys.Fs.write_durable("$path.$at.torn", torn, .Stable) catch { std.sys.IoError { .. } => {} }
             truncate_file(fd, good)?
             sync_file(fd)?
             let last = s.segments.len() - 1

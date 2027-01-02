@@ -24,7 +24,7 @@ A refused request had no effect. If the connection ends before the answer, the o
 | 5 | conflict | the text is the sequence number that was found |
 | 6 | lease lost | the text is the sequence number of the message |
 | 7 | too large | |
-| 8 | storage failure | the stream is shut until the server restarts |
+| 8 | storage failure | the stream is closed, and the server tries to open it again every 5 seconds |
 | 9 | follower | this server copies another one and takes no writes. In a cluster, connect to the others: one of them is the primary, or will be soon |
 | 10 | forbidden | the token does not allow this |
 | 11 | full | a limit of the server is reached |

@@ -31,7 +31,7 @@ class Server:
             # A limit for files is how these tests make writes fail.
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
             if file_limit:
-                resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+                resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, resource.RLIM_INFINITY))
 
         self.process = subprocess.Popen(
             [PROGRAM, "serve", "--dir", self.dir.name, *(self.args if "--listen" in self.args else ("--listen", f"127.0.0.1:{self.port}", *self.args))],

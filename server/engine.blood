@@ -157,6 +157,7 @@ pub struct Engine {
     /// The second in which a refusal for lack of permission was last written to the log.
     priv denied_at: u64
     priv round: Round
+    priv mend_at: u64
 }
 
 /// What a server allows itself.
@@ -214,7 +215,7 @@ pub fn open_engine(move o: Setup, now: u64, mono: u64 = 0) -> Engine
     let e = Engine {
         dir: dir.clone(), sync, grants: o.grants, topics: [], damaged: [], next_id: 1, orphans: [], watchers: [], version: now,
         replicas: o.replicas, limits: o.limits, lineage,
-        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0, round: Round {},
+        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0, round: Round {}, mend_at: 0,
     }
     if e.cluster is .Some(c) { e.lineage.id = c.file.id.clone() }
     for d in std.sys.Fs.list("$dir/streams")? {
@@ -757,7 +758,7 @@ priv fn flush_topics(mut topics: Vec<Topic>, due: Vec<u64>, files: Vec<i32>, own
 
 priv fn fail_topic(mut t: Topic, mut conns: Vec<Conn>, err: std.sys.IoError) needs { std.sys.Stdio } {
     t.stream.failed = true
-    let _ = storage("stream ${t.stream.name}: ${err.path}: ${err.kind.message()}; closed until restart")
+    let _ = storage("stream ${t.stream.name}: ${err.path}: ${err.kind.message()}. It is closed until that works")
     shut_topic(mut t, mut conns)
 }
 
@@ -913,6 +914,29 @@ pub fn Engine.tidy(mut e: Engine, now: Now, flush_due: bool) needs { std.sys.Fs,
         if e.topics[i].stream.settle_note() { left -= 1; if left == 0 { e.next_note = i + 1 } }
     }
 }
+
+/// Opens the streams again that were closed because of a failed write, for example on a full disk. In
+/// a cluster the process ends instead, and the one that is started next does this.
+pub fn Engine.mend(mut e: Engine, now: Now) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if e.cluster is .Some(_) || now.mono < e.mend_at { return }
+    e.mend_at = now.mono + MEND_EVERY_MS
+    for t in mut e.topics {
+        if !t.stream.failed { continue }
+        let fresh = reopen_stream(mut t.stream, now.wall) catch {
+            std.sys.IoError { path, kind } => { let _ = storage("stream ${t.stream.name}: $path: ${kind.message()}. It stays closed"); continue },
+            Damaged { what } => { let _ = storage("stream ${t.stream.name}: $what. It stays closed"); continue },
+        }
+        // Confirmations of followers are asked for again, as after a restart.
+        if t.stream.gated { fresh.gate(true) }
+        let old = std.mem.replace(mut t.stream, move fresh)
+        old.close()
+        t.stir = true
+        log(.Info, "stream ${t.stream.name} is open again")
+    }
+}
+
+/// Time between two tries to open closed streams, in milliseconds.
+priv const MEND_EVERY_MS: u64 = 5000
 
 /// Notes about flushed logs that are flushed themselves in one round of housekeeping.
 priv const NOTES_MOST: u64 = 8

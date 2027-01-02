@@ -524,3 +524,32 @@ test "a copy of a stream confirms nothing before the roster lists the stream" {
         let _ = e.close()
     }
 }
+
+test "a member that lost its disk joins with all data, and after a majority without it was heard" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        let w = new_world(3)
+        boot(mut w, 0)?
+        let .Some(e) = std.mem.take(mut w.nodes[0].engine) else { assert false; return }
+        add_topic(mut e, create_shared("/d/streams/a", "a", bloodstream.StreamConfig {}, .Always, Now { wall: NOW, mono: 0 })?)
+        let .Some(cl) = std.mem.take(mut e.cluster) else { assert false; return }
+        // When member 0 came back, at 50, the stream ended at 100. Member 1 answered a question from 60.
+        cl.links[0].life = "second"
+        cl.links[0].goals = [(e.topics[0].stream.uid.clone(), 100)]
+        cl.links[0].goal_at = 50
+        cl.links[1].joined = true
+        cl.links[1].ok_sent = 60
+        let name = cl.links[0].name.clone()
+        e.topics[0].acks = [Ack { id: name, addr: 100, heard: 0, counts: false }]
+        assert may_join(e, cl, 0, 2)
+        e.topics[0].acks[0].addr = 99
+        assert !may_join(e, cl, 0, 2)
+        e.topics[0].acks[0].addr = 100
+        // That answer is older than the return of member 0: in between somebody else may have been elected.
+        cl.links[1].ok_sent = 50
+        assert !may_join(e, cl, 0, 2)
+        cl.links[1].ok_sent = 60
+        cl.links[1].joined = false
+        assert !may_join(e, cl, 0, 2)
+        let _ = e.close()
+    }
+}
