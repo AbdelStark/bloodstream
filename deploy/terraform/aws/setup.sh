@@ -82,6 +82,8 @@ WantedBy=timers.target
 EOF
 
 mkdir -p /etc/systemd/system/bloodstream.service.d
+# As many subjects and message ids as half of the memory holds, with about 120 bytes for each.
+MAX_KEYS=$(awk '/^MemTotal:/ { printf "%d", $2 * 1024 / 2 / 120 }' /proc/meminfo)
 cat > /etc/systemd/system/bloodstream.service.d/cluster.conf <<EOF
 [Unit]
 # Without its volume a member would begin with an empty directory.
@@ -90,7 +92,7 @@ AssertPathIsMountPoint=/var/lib/bloodstream
 [Service]
 EnvironmentFile=/etc/bloodstream/environment
 ExecStart=
-ExecStart=/usr/local/bin/bloodstream serve --dir /var/lib/bloodstream --listen $ADDRESS:7433 --metrics $ADDRESS:7434 --tokens /etc/bloodstream/tokens.json --node $NODE --cluster $CLUSTER --election-ms $ELECTION_MS --max-bytes $MAX_BYTES
+ExecStart=/usr/local/bin/bloodstream serve --dir /var/lib/bloodstream --listen $ADDRESS:7433 --metrics $ADDRESS:7434 --tokens /etc/bloodstream/tokens.json --node $NODE --cluster $CLUSTER --election-ms $ELECTION_MS --max-bytes $MAX_BYTES --max-keys $MAX_KEYS
 Restart=always
 EOF
 systemctl daemon-reload

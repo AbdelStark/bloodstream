@@ -45,6 +45,10 @@ pub struct Conn {
     pub web: bool
     /// When it connected, in monotonic milliseconds.
     pub since: u64
+    /// When it last sent something or took something, in monotonic milliseconds.
+    pub moved: u64
+    /// The client is a server that copies the log. It is never cut off to save memory.
+    pub copies: bool
     /// This is our connection to the primary, and `inbox` holds its answers.
     pub upstream: bool
     /// The same to this member of the cluster.
@@ -63,8 +67,20 @@ pub fn Conn.new(fd: i32, gen: u64) -> Conn {
     Conn {
         fd, gen, inbox: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), sent: 0, broken: false, blocked: false,
         draining: false, held: false, choked: false,
-        digest: [], grant: .None, safe: 0, holds: [], web: false, since: 0, upstream: false, member: .None, topic: 0, place: Place { seq: 0, addr: 0 }, parked: 0, wrote: [],
+        digest: [], grant: .None, safe: 0, holds: [], web: false, since: 0, moved: 0, copies: false, upstream: false, member: .None, topic: 0, place: Place { seq: 0, addr: 0 }, parked: 0, wrote: [],
     }
+}
+
+/// Memory that the connection holds for what was received and for what is to be sent.
+pub fn Conn.buffered(c: Conn) -> u64 { c.inbox.cap() + c.out.cap() }
+
+/// Whether a request of the client waits for messages.
+pub fn Conn.is_waiting(c: Conn) -> bool { c.parked > 0 }
+
+/// Gives back large buffers that hold nothing.
+pub fn Conn.slim(mut c: Conn) {
+    if c.out.len() == 0 && c.out.cap() > SHORT_REPLY { c.out = std.bytes.Bytes.new() }
+    if c.inbox.len() == 0 && c.inbox.cap() > SHORT_REPLY { c.inbox = std.bytes.Bytes.new() }
 }
 
 priv enum Want {
@@ -158,6 +174,10 @@ pub struct Engine {
     priv denied_at: u64
     priv round: Round
     priv mend_at: u64
+    /// Bytes that the connections of clients hold. The loop counts them anew in each round.
+    pub buffered: u64
+    /// `Stream.keys` of all streams, counted at the end of each round.
+    pub keys: u64
 }
 
 /// What a server allows itself.
@@ -166,6 +186,12 @@ pub struct Limits {
     pub max_streams: u64 = 1024
     /// Bytes of all logs together. Publishing stops there, and reading goes on. 0 for no limit.
     pub max_bytes: u64 = 0
+    /// Subjects, remembered message ids and consumers of all streams together, which the memory has to
+    /// hold. Above it nothing new is taken. 0 for no limit.
+    pub max_keys: u64 = 0
+    /// Bytes that the connections of clients may hold together. From half of it on answers are short,
+    /// and above it the clients that hold the most are disconnected.
+    pub max_buffers: u64 = 268_435_456
 }
 
 /// Counters since the start.
@@ -194,6 +220,8 @@ pub struct Setup {
 priv const MAX_PARKED: u64 = 1024
 /// Most bytes of records in one answer.
 priv const MAX_REPLY: u64 = 8_388_608
+/// The same when the memory for connections is half used. One message always fits.
+pub const SHORT_REPLY: u64 = 65_536
 
 /// Opens every stream below `dir`.
 pub fn open_engine(move o: Setup, now: u64, mono: u64 = 0) -> Engine
@@ -215,7 +243,7 @@ pub fn open_engine(move o: Setup, now: u64, mono: u64 = 0) -> Engine
     let e = Engine {
         dir: dir.clone(), sync, grants: o.grants, topics: [], damaged: [], next_id: 1, orphans: [], watchers: [], version: now,
         replicas: o.replicas, limits: o.limits, lineage,
-        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0, round: Round {}, mend_at: 0,
+        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0, round: Round {}, mend_at: 0, buffered: 0, keys: 0,
     }
     if e.cluster is .Some(c) { e.lineage.id = c.file.id.clone() }
     for d in std.sys.Fs.list("$dir/streams")? {
@@ -350,6 +378,7 @@ priv fn dispatch(mut e: Engine, mut c: Conn, slot: u64, corr: u32, op: u8, b: [u
         let whole = op == bloodstream.OP_TOPICS || op == bloodstream.OP_FOLLOW || op == bloodstream.OP_PROMOTE || among
         if whole && !e.grants[g].streams.is_empty() { fail refuse(.Forbidden, "this token is not good for all streams") }
     }
+    if among || op == bloodstream.OP_TOPICS || op == bloodstream.OP_FOLLOW { c.copies = true }
     if among { return answer_member(mut e, mut c, slot, corr, op, mut r, now)? }
     if op == bloodstream.OP_PROMOTE {
         if e.is_clustered() { fail refuse(.BadRequest, "the members of a cluster choose the primary") }
@@ -397,6 +426,17 @@ priv fn dispatch(mut e: Engine, mut c: Conn, slot: u64, corr: u32, op: u8, b: [u
     if writes {
         let most = e.limits.max_bytes
         if op == bloodstream.OP_PUBLISH && most != 0 && e.bytes() >= most { fail refuse(.Full, "the server keeps $most bytes at most") }
+        if e.limits.max_keys != 0 && e.keys >= e.limits.max_keys {
+            let s: view Stream = e.topics[i].stream
+            let more = match op {
+                bloodstream.OP_PUBLISH => brings_new(s, b, r),
+                bloodstream.OP_FORK => true,
+                // Workers create their queue at each start, and hear that it exists.
+                bloodstream.OP_CONSUMER_CREATE => { let ahead = std.bytes.Reader.new(b[bloodstream.FRAME_HEADER + r.pos()..b.len()]); !s.consumers.contains_str(text(mut ahead)?) },
+                _ => false,
+            }
+            if more { fail refuse(.Full, "the server keeps ${e.limits.max_keys} subjects, message ids and queues at most") }
+        }
         e.topics[i].stir = true
         if !c.wrote.contains(e.topics[i].id) { c.wrote.push(e.topics[i].id) }
     }
@@ -416,7 +456,7 @@ priv fn dispatch(mut e: Engine, mut c: Conn, slot: u64, corr: u32, op: u8, b: [u
             c.out.push_byte(0)
             // A page can start in this round's own messages.
             e.topics[i].stream.commit()?
-            let page = e.topics[i].stream.history(subject, before, std.num.min(limit, 65_536), std.num.min(max_bytes, MAX_REPLY), mut c.out)?
+            let page = e.topics[i].stream.history(subject, before, std.num.min(limit, 65_536), std.num.min(max_bytes, longest_reply(e.buffered, e.limits.max_buffers)), mut c.out)?
             c.out.put_u64_le(at, page.before)
             c.out.set(at + 8, if page.truncated { 1 } else { 0 })
         },
@@ -534,6 +574,30 @@ priv fn set_limits(mut e: Engine, i: u64, config: bloodstream.StreamConfig) need
     e.version += 1
 }
 
+/// Whether the request to publish at `start` in `b` has a subject or an id that the stream does not know.
+/// One that cannot be read is left to `publish`.
+priv fn brings_new(s: Stream, b: [u8], start: std.bytes.Reader) -> bool {
+    let at = start.pos()
+    let r = std.bytes.Reader.new(b[bloodstream.FRAME_HEADER..b.len()])
+    let _ = r.take(at)
+    let found: Option<bool> = try {
+        let flags = r.u8() ?? fail bad()
+        if flags & (bloodstream.EXPECT_STREAM | bloodstream.EXPECT_SUBJECT) != 0 { let _ = r.u64_le() }
+        if flags & bloodstream.WITH_SETTLE != 0 {
+            let _ = text(mut r)?
+            let _ = take_leases(mut r)?
+        }
+        let n = (r.u32_le() ?? fail bad()).to_u64()
+        let at = bloodstream.FRAME_HEADER + r.pos()
+        for _i in 0..n {
+            let entry = bloodstream.entry_at(b, at) ?? fail bad()
+            if s.is_new(bloodstream.cut(b, entry.subject), bloodstream.cut(b, entry.id)) { break true }
+            at = entry.end()
+        } else { false }
+    }
+    found ?? false
+}
+
 priv fn publish(mut s: Stream, mut c: Conn, b: [u8], mut r: std.bytes.Reader) -> u64 fails { Refused } {
     let flags = r.u8() ?? fail bad()
     let p = Publish { flags, expect: 0, consumer: "", leases: [], entries: [] }
@@ -646,7 +710,7 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
     flush_topics(mut e.topics, due, files, owners, mut conns)
     let ends: Vec<u64> = []
     for i in due {
-        let n = answer(mut e.topics[i], mut conns, now, e.cluster is .Some(_))
+        let n = answer(mut e.topics[i], mut conns, now, e.cluster is .Some(_), mut e.buffered, e.limits.max_buffers)
         e.stats.delivered += n
         ends.push(e.topics[i].stream.local_end())
     }
@@ -662,6 +726,8 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
         next = std.num.min(next, e.topics[i].wake)
     }
     for c in mut conns { release(mut c, e.topics) }
+    e.keys = 0
+    for t in e.topics { e.keys += t.stream.keys() }
     next
 }
 
@@ -674,7 +740,8 @@ priv fn answer_members(mut t: Topic, mut conns: Vec<Conn>, now: Now) -> bool nee
     for w in move std.mem.take(mut t.waiters) { if w.want is .Copy { .. } { members.push(move w) } else { others.push(move w) } }
     let slots: Vec<u64> = [w.slot for w in members]
     t.waiters = move members
-    let _ = answer(mut t, mut conns, now, true)
+    let servers_only: u64 = 0
+    let _ = answer(mut t, mut conns, now, true, mut servers_only, std.u64.MAX)
     t.waiters.append_move(others)
     t.stir = true
     let any = false
@@ -774,9 +841,12 @@ priv fn is_there(conns: Vec<Conn>, w: Waiter) -> bool {
     w.slot < conns.len() && conns[w.slot].gen == w.gen && conns[w.slot].fd != -1
 }
 
+/// The most bytes of messages in one answer.
+priv fn longest_reply(buffered: u64, budget: u64) -> u64 { if buffered >= budget / 2 { SHORT_REPLY } else { MAX_REPLY } }
+
 /// Answers the waiters of `t` that have something to get or whose time is up, and answers how many
 /// messages workers received.
-priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now, clustered: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now, clustered: bool, mut buffered: u64, budget: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
     let delivered: u64 = 0
     let hot = false
     let wake = std.u64.MAX
@@ -785,6 +855,11 @@ priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now, clustered: bool) ->
         if !is_there(conns, w) { continue }
         // A client that does not read gets nothing more until it does.
         if conns[w.slot].out.len() > MAX_REPLY * 2 { conns[w.slot].choked = true; kept.push(move w); continue }
+        let slot = w.slot
+        let held = conns[slot].buffered()
+        // The loop makes room before the next round.
+        if buffered >= budget && !conns[w.slot].copies { hot = true; kept.push(move w); continue }
+        let most = if conns[w.slot].copies { MAX_REPLY } else { longest_reply(buffered, budget) }
         let at = conns[w.slot].out.len()
         let op = match w.want {
             .Fetch { .. } => bloodstream.OP_FETCH, .Pull { .. } => bloodstream.OP_PULL,
@@ -799,7 +874,7 @@ priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now, clustered: bool) ->
             if t.stream.failed { fail refuse(.Storage, "the stream is closed after a disk error") }
             match w.want {
                 .Fetch { place, filter, max_bytes } => {
-                    let to = fetch_reply(mut t.stream, place, filter, max_bytes, over, mut conns[w.slot].out)?
+                    let to = fetch_reply(mut t.stream, place, filter, std.num.min(max_bytes, most), over, mut conns[w.slot].out)?
                     conns[w.slot].topic = t.id
                     conns[w.slot].place = to.0
                     again = to.0.seq <= t.stream.seen.seq
@@ -807,7 +882,7 @@ priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now, clustered: bool) ->
                     to.1
                 },
                 .Pull { consumer, max, max_bytes } => {
-                    let got = pull_reply(mut t.stream, consumer, max, max_bytes, over, now.wall / 1000, mut conns[w.slot].out)?
+                    let got = pull_reply(mut t.stream, consumer, max, std.num.min(max_bytes, most), over, now.wall / 1000, mut conns[w.slot].out)?
                     delivered += got.0
                     // The answer must not leave before the leases are on the disk.
                     if got.0 > 0 && !conns[w.slot].wrote.contains(t.id) { conns[w.slot].wrote.push(t.id) }
@@ -846,6 +921,7 @@ priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now, clustered: bool) ->
             }
             kept.push(move w)
         }
+        if !conns[slot].copies { buffered += conns[slot].buffered().saturating_sub(held) }
     }
     t.waiters = kept
     t.stir = hot

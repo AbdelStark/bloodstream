@@ -28,6 +28,8 @@ pub struct Options {
     /// End once the copy holds what the primary had at the start. Nobody can connect.
     pub once: bool = false
     pub max_connections: u64 = 4096
+    /// Silence after which a client without a waiting request is disconnected, in milliseconds. 0 for never.
+    pub idle_ms: u64 = 0
     pub limits: Limits = Limits {}
 }
 
@@ -51,6 +53,8 @@ priv const READ_MOST: u64 = 2_097_152
 priv const READ_STEP: u64 = 262_144
 /// Unsent bytes above which a client's requests are left alone.
 priv const OUT_MOST: u64 = 16_777_216
+/// Time without any progress after which a client that has to read or to finish a request is given up.
+priv const STUCK_MS: u64 = 60_000
 
 priv struct Loop {
     poll: std.sys.Poller
@@ -61,6 +65,12 @@ priv struct Loop {
     max_connections: u64
     /// Connections that were turned away.
     rejected: u64
+    /// Clients that were disconnected to save memory, or because they were stuck or idle.
+    dropped: u64
+    /// The listeners are not watched until this moment, because the system has no files left.
+    deaf_until: u64
+    /// When the log last said so.
+    deaf_said: u64
     /// How long rounds with work took, and how many.
     rounds: Histogram
     /// The slot of the connection to the primary.
@@ -136,7 +146,7 @@ priv fn serve_locked(o: Options)
     defer { if web >= 0 { close_socket(web) } }
     let l = Loop {
         poll: std.sys.Poll.open() catch { err => fail stopped(err) }, conns: [], free: [], next_gen: 1,
-        open: 0, max_connections: o.max_connections, rejected: 0, rounds: Histogram.new(),
+        open: 0, max_connections: fit_files(o.max_connections), rejected: 0, dropped: 0, deaf_until: 0, deaf_said: 0, rounds: Histogram.new(),
         upstream: .None, dialing: false, heard_at: 0, dial_at: 0, trouble: "", peers: peers_of(o.cluster),
     }
     let dead = ""
@@ -173,6 +183,28 @@ priv fn serve_locked(o: Options)
     if ended is .Err(err) { fail stopped(err) }
     if !clean { fail Stopped { why: "${o.dir}: the last flush failed" } }
     if !o.once { log(.Info, "stopped") }
+}
+
+/// Each connection is an open file, and so are the logs. If the logs run out of files they cannot be
+/// written, so connections get at most half of what the system allows.
+priv fn fit_files(wanted: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let text: Option<str> = try std.sys.Fs.read_text("/proc/self/limits")
+    let most = files_allowed(text ?? "")
+    if most == 0 || wanted <= most / 2 { return wanted }
+    log(.Warn, "the system allows $most open files, so only ${most / 2} connections are taken. Raise the limit (ulimit -n, LimitNOFILE) for more")
+    std.num.max(most / 2, 1)
+}
+
+/// The soft limit for open files in the text of `/proc/self/limits`, 0 if there is none.
+priv fn files_allowed(text: str) -> u64 {
+    for line in text.lines() {
+        if !line.starts_with("Max open files") { continue }
+        for word in line.split(" ") {
+            let n: Option<u64> = try word.parse_u64()
+            if n is .Some(n) { return n }
+        }
+    }
+    0
 }
 
 priv fn listen(a: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -260,29 +292,37 @@ priv fn run(mut l: Loop, mut e: Engine, o: Options, names: Names, listener: i32,
                     if ev.writable || ev.hangup || ev.error { finish_dial(mut l, mut e, i, o, now) }
                     continue
                 }
-                if ev.readable || ev.hangup || ev.error { receive(mut l, i) }
+                let held = l.conns[i].buffered()
+                if ev.readable || ev.hangup || ev.error { receive(mut l, i, e, now) }
                 serve_one(mut l, i, mut e, now)
+                count(l.conns[i], held, mut e)
             }
         }
-        for i in 0..l.conns.len() { if l.conns[i].held { serve_one(mut l, i, mut e, now) } }
+        for i in 0..l.conns.len() {
+            if !l.conns[i].held { continue }
+            let held = l.conns[i].buffered()
+            serve_one(mut l, i, mut e, now)
+            count(l.conns[i], held, mut e)
+        }
         // The log for the other members of a cluster may leave now. Nothing else is sent before the flush:
         // an answer must not overtake the commit it speaks of.
         if e.begin_round(mut l.conns, now) {
             for i in 0..l.conns.len() {
-                if l.conns[i].fd >= 0 && !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].safe > l.conns[i].sent { send(mut l, i) }
+                if l.conns[i].fd >= 0 && !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].safe > l.conns[i].sent { send(mut l, i, now) }
             }
         }
         wake = e.settle_round(mut l.conns, now)
         for i in 0..l.conns.len() {
             if l.conns[i].fd < 0 { continue }
             // Before sending: after a failed commit, `out` holds answers that are not true.
-            if !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].safe > l.conns[i].sent { send(mut l, i) }
+            if !l.conns[i].broken && !l.conns[i].blocked && l.conns[i].safe > l.conns[i].sent { send(mut l, i, now) }
             if l.conns[i].broken {
                 if l.conns[i].member is .Some(m) { if !is_dialing(l, i) { e.lose_member(m) } }
                 hang_up(mut l, i, now)
             }
-            else if (l.conns[i].held && l.conns[i].out.len() < OUT_MOST) || (l.conns[i].choked && l.conns[i].out.len() == 0) { wake = now.mono }
+            else if (l.conns[i].held && l.conns[i].out.len() < out_most(l.conns[i], e)) || (l.conns[i].choked && l.conns[i].out.len() == 0) { wake = now.mono }
         }
+        if make_room(mut l, mut e, now) { wake = now.mono }
         if !e.must_end().is_empty() { return }
         if leaving is .Some(since) { if e.has_left() || now.mono > since + 3000 { return } }
         if o.once && (e.is_caught_up() || !e.stuck().is_empty() || !e.copy_trouble().is_empty() || !l.trouble.is_empty()) { return }
@@ -294,8 +334,9 @@ priv fn run(mut l: Loop, mut e: Engine, o: Options, names: Names, listener: i32,
             e.mend(now)
             tidy_at = now.mono + if e.sync == .Interval { SYNC_EVERY_MS } else { 1000 }
             if flush_due { flush_at = now.mono + SYNC_EVERY_MS }
-            lose_patience(mut l, e, now)
+            lose_patience(mut l, e, o.idle_ms, now)
         }
+        if l.deaf_until != 0 && now.mono >= l.deaf_until { hear_again(mut l, listener, web); wake = now.mono }
     }
 }
 
@@ -307,7 +348,7 @@ priv fn reload(mut l: Loop, mut e: Engine, o: Options) needs { std.sys.Fs, std.s
 }
 
 /// Disconnects clients that never said who they are, and a primary that fell silent.
-priv fn lose_patience(mut l: Loop, e: Engine, now: Now) needs { std.sys.Net, std.sys.Poll } {
+priv fn lose_patience(mut l: Loop, e: Engine, idle_ms: u64, now: Now) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     for i in 0..l.conns.len() {
         if l.conns[i].fd < 0 { continue }
         if l.conns[i].member is .Some(_) { continue }
@@ -315,7 +356,59 @@ priv fn lose_patience(mut l: Loop, e: Engine, now: Now) needs { std.sys.Net, std
             // After a promotion there is nothing to copy any more.
             if now.mono > l.heard_at + SILENCE_MS || !e.is_follower() { hang_up(mut l, i, now) }
         } else if now.mono > l.conns[i].since + PATIENCE_MS && (l.conns[i].web || !e.is_known(l.conns[i])) { hang_up(mut l, i, now) }
+        else if now.mono > l.conns[i].moved + STUCK_MS && (l.conns[i].blocked || l.conns[i].inbox.len() > 0 && !l.conns[i].held) { drop_client(mut l, i, "it does not go on reading or sending", now) }
+        else if idle_ms > 0 && now.mono > l.conns[i].moved + idle_ms && l.conns[i].out.len() == 0 && !l.conns[i].is_waiting() { drop_client(mut l, i, "it was idle", now) }
+        if l.conns[i].fd >= 0 { l.conns[i].slim() }
     }
+}
+
+// ---- Memory of the connections
+
+priv fn count(c: Conn, before: u64, mut e: Engine) {
+    if !is_client(c) { return }
+    e.buffered = (e.buffered + c.buffered()).saturating_sub(before)
+}
+
+/// Not a server that we copy, or that copies us.
+priv fn is_client(c: Conn) -> bool { c.fd >= 0 && !c.upstream && c.member is .None && !c.copies }
+
+/// Unsent bytes above which the requests of `c` wait.
+priv fn out_most(c: Conn, e: Engine) -> u64 {
+    if is_client(c) && e.buffered >= e.limits.max_buffers / 2 { SHORT_REPLY } else { OUT_MOST }
+}
+
+/// Counts what the connections hold. If it is much, gives back empty buffers, and if it is still more than
+/// the limit, disconnects the clients that hold the most. Answers whether it did that.
+priv fn make_room(mut l: Loop, mut e: Engine, now: Now) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let budget = e.limits.max_buffers
+    let tight = e.buffered >= budget / 2
+    let sum: u64 = 0
+    for c in mut l.conns {
+        if !is_client(c) { continue }
+        if tight { c.slim() }
+        sum += c.buffered()
+    }
+    let dropped = false
+    while sum >= budget {
+        let most: u64 = 0
+        let who: Option<u64> = .None
+        for i in 0..l.conns.len() {
+            if is_client(l.conns[i]) && l.conns[i].buffered() > most { most = l.conns[i].buffered(); who = .Some(i) }
+        }
+        let .Some(i) = who else { break }
+        drop_client(mut l, i, "it holds $most bytes, and --max-buffers is used up", now)
+        sum -= most
+        dropped = true
+    }
+    e.buffered = sum
+    dropped
+}
+
+priv fn drop_client(mut l: Loop, i: u64, why: str, now: Now) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    l.dropped += 1
+    // The first ones say what is going on, and a crowd of them does not fill the log.
+    if l.dropped <= 10 || l.dropped % 1000 == 0 { log(.Warn, "a client was disconnected: $why. ${l.dropped} since the start") }
+    hang_up(mut l, i, now)
 }
 
 // ---- The connection to the primary
@@ -486,13 +579,34 @@ priv fn add_conn(mut l: Loop, move c: Conn, interest: std.sys.Interest) -> Optio
     .Some(i)
 }
 
-priv fn accept(mut l: Loop, listener: i32, web: bool, now: Now) needs { std.sys.Net, std.sys.Poll } {
+priv fn hear_again(mut l: Loop, listener: i32, web: i32) needs { std.sys.Poll } {
+    l.deaf_until = 0
+    // One of them may still be watched, and then this changes nothing.
+    std.sys.Poll.register(mut l.poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => {} }
+    if web >= 0 { std.sys.Poll.register(mut l.poll, web, std.sys.Token { raw: WEB }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => {} } }
+}
+
+priv fn accept(mut l: Loop, listener: i32, web: bool, now: Now) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     loop {
         let fd = std.os.from_raw(listener)
-        let next: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(fd)
+        let next = try std.sys.Net.accept_nonblocking(fd)
         let _ = std.os.into_raw(move fd)
-        let .Some(client) = move next else { return }
-        let raw = std.os.into_raw(move client)
+        let raw: i32 = match move next {
+            .Ok(client) => std.os.into_raw(move client),
+            .Err(err) => {
+                // No files left. The client stays in the queue of the system, and asking again at once
+                // would only burn time.
+                if err.kind is .Other { .. } {
+                    if l.deaf_said == 0 || now.mono >= l.deaf_said + 1000 {
+                        log(.Error, "cannot take new connections: ${err.kind.message()}")
+                        l.deaf_said = now.mono
+                    }
+                    l.deaf_until = now.mono + 1000
+                    std.sys.Poll.deregister(mut l.poll, listener) catch { std.sys.IoError { .. } => {} }
+                }
+                return
+            },
+        }
         if l.open >= l.max_connections {
             l.rejected += 1
             close_socket(raw)
@@ -501,6 +615,7 @@ priv fn accept(mut l: Loop, listener: i32, web: bool, now: Now) needs { std.sys.
         let c = Conn.new(raw, l.next_gen)
         c.web = web
         c.since = now.mono
+        c.moved = now.mono
         let _ = add_conn(mut l, move c, std.sys.Interest.of(.Readable))
     }
 }
@@ -529,12 +644,16 @@ priv fn hang_up(mut l: Loop, i: u64, now: Now) needs { std.sys.Net, std.sys.Poll
     let fd = l.conns[i].fd
     std.sys.Poll.deregister(mut l.poll, fd) catch { std.sys.IoError { .. } => {} }
     close_socket(fd)
+    // There is a file for the next one.
+    if l.deaf_until != 0 { l.deaf_until = now.mono }
     l.conns[i] = Conn.new(-1, 0)
     l.free.push(i)
 }
 
 /// Reads what the socket has, up to the limit for a round.
-priv fn receive(mut l: Loop, i: u64) needs { std.sys.Net } {
+priv fn receive(mut l: Loop, i: u64, e: Engine, now: Now) needs { std.sys.Net } {
+    // The rest stays in the socket until there is room.
+    if is_client(l.conns[i]) && e.buffered >= e.limits.max_buffers { return }
     if l.conns[i].held && l.conns[i].inbox.len() > READ_MOST { return }
     let fd = std.os.from_raw(l.conns[i].fd)
     let total: u64 = 0
@@ -543,6 +662,7 @@ priv fn receive(mut l: Loop, i: u64) needs { std.sys.Net } {
             .Ok(0) => { l.conns[i].broken = true; break },
             .Ok(n) => {
                 total += n
+                l.conns[i].moved = now.mono
                 // A short read has emptied the socket. Asking again would only say so.
                 if n < READ_STEP / 4 { break }
             },
@@ -560,7 +680,8 @@ priv fn receive(mut l: Loop, i: u64) needs { std.sys.Net } {
 priv fn work(mut c: Conn, slot: u64, mut e: Engine, now: Now) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let inbox = std.mem.take(mut c.inbox)
     let at: u64 = 0
-    while c.out.len() < OUT_MOST {
+    let out_most = out_most(c, e)
+    while c.out.len() < out_most {
         let most = if c.upstream { bloodstream.MAX_FRAME * 2 } else if e.is_known(c) { bloodstream.MAX_FRAME } else { MAX_STRANGER }
         match bloodstream.frame_len(inbox, at, most) {
             .Some(0) => break,
@@ -575,18 +696,18 @@ priv fn work(mut c: Conn, slot: u64, mut e: Engine, now: Now) needs { std.sys.Fs
             .None => { c.broken = true; break },
         }
     }
-    c.held = at < inbox.len() && c.out.len() >= OUT_MOST
+    c.held = at < inbox.len() && c.out.len() >= out_most
     inbox.consume(at)
     c.inbox = inbox
 }
 
 /// Sends what the socket takes, and waits for room if something is left.
-priv fn send(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn send(mut l: Loop, i: u64, now: Now) needs { std.sys.Net, std.sys.Poll } {
     let fd = std.os.from_raw(l.conns[i].fd)
     let full = false
     while l.conns[i].sent < l.conns[i].safe {
         match try std.sys.Net.send_vectored2(fd, l.conns[i].out.view_of()[l.conns[i].sent..l.conns[i].safe], "") {
-            .Ok(n) => l.conns[i].sent += n,
+            .Ok(n) => { l.conns[i].sent += n; l.conns[i].moved = now.mono },
             .Err(err) => {
                 if err.kind is .WouldBlock { full = true } else { l.conns[i].broken = true }
                 break
@@ -594,6 +715,7 @@ priv fn send(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
         }
     }
     let raw = std.os.into_raw(move fd)
+    if full && !l.conns[i].blocked { l.conns[i].moved = now.mono }
     l.conns[i].blocked = full
     if l.conns[i].sent == l.conns[i].out.len() {
         l.conns[i].out.clear()

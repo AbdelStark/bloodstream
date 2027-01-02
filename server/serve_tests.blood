@@ -1,0 +1,8 @@
+namespace bloodstream.server
+
+test "the limit for open files is read from what Linux says" {
+    let text = "Limit                     Soft Limit           Hard Limit           Units     \nMax processes             62000                62000                processes \nMax open files            1024                 524288               files     \n"
+    assert files_allowed(text) == 1024
+    assert files_allowed("Max open files            unlimited            unlimited            files\n") == 0
+    assert files_allowed("") == 0
+}
