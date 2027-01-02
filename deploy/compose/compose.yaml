@@ -1,0 +1,70 @@
+# A cluster of three on one machine, with Prometheus and Grafana. To try bloodstream and to develop
+# against it. All three share one machine and one disk, so this does not keep data safe.
+#
+#     docker compose -f deploy/compose/compose.yaml up --detach --wait
+#     bloodstream info -s 127.0.0.1:7433,127.0.0.1:7443,127.0.0.1:7453
+#
+# Grafana is at http://127.0.0.1:3000 and Prometheus at http://127.0.0.1:9090. BLOODSTREAM_IMAGE
+# chooses another image.
+name: bloodstream
+
+x-member: &member
+  image: ${BLOODSTREAM_IMAGE:-ghcr.io/abdelstark/bloodstream:0.2.0}
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  stop_grace_period: 30s
+
+x-serve: &cluster a=a:7433,b=b:7433,c=c:7433
+
+services:
+  a:
+    <<: *member
+    command: [serve, --dir, /data, --listen, "0.0.0.0:7433", --metrics, "0.0.0.0:7434", --node, a, --cluster, *cluster]
+    ports: ["127.0.0.1:7433:7433"]
+    volumes: ["data-a:/data"]
+  b:
+    <<: *member
+    command: [serve, --dir, /data, --listen, "0.0.0.0:7433", --metrics, "0.0.0.0:7434", --node, b, --cluster, *cluster]
+    ports: ["127.0.0.1:7443:7433"]
+    volumes: ["data-b:/data"]
+  c:
+    <<: *member
+    command: [serve, --dir, /data, --listen, "0.0.0.0:7433", --metrics, "0.0.0.0:7434", --node, c, --cluster, *cluster]
+    ports: ["127.0.0.1:7453:7433"]
+    volumes: ["data-c:/data"]
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - ../helm/bloodstream/files/alerts.yaml:/etc/prometheus/alerts.yaml:ro
+      - prometheus:/prometheus
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      # Everybody on this machine may look, and nobody needs a password.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    volumes:
+      - ./grafana.yaml:/etc/grafana/provisioning/datasources/bloodstream.yaml:ro
+      - ./dashboards.yaml:/etc/grafana/provisioning/dashboards/bloodstream.yaml:ro
+      - ../helm/bloodstream/files/dashboard.json:/var/lib/grafana/dashboards/bloodstream.json:ro
+      - grafana:/var/lib/grafana
+
+volumes:
+  data-a:
+  data-b:
+  data-c:
+  prometheus:
+  grafana:

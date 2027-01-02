@@ -14,6 +14,9 @@ grep -q "version: \"$plain\"" cli/args.blood || { echo "cli/args.blood does not 
 grep -q "^version = \"$plain\"$" clients/python/pyproject.toml || { echo "clients/python/pyproject.toml does not have version $plain" >&2; exit 1; }
 grep -q "\"version\": \"$plain\"" clients/typescript/package.json || { echo "clients/typescript/package.json does not have version $plain" >&2; exit 1; }
 
+grep -q "^version: $plain$" deploy/helm/bloodstream/Chart.yaml && grep -q "^appVersion: $plain$" deploy/helm/bloodstream/Chart.yaml || { echo "deploy/helm/bloodstream/Chart.yaml does not have version $plain" >&2; exit 1; }
+grep -q "bloodstream:$plain}" deploy/compose/compose.yaml || { echo "deploy/compose/compose.yaml does not have version $plain" >&2; exit 1; }
+
 toolchain=$(python3 -c 'import os, shutil; print(os.path.dirname(os.path.realpath(shutil.which("blood"))))')
 case "$(uname -s)-$(uname -m)" in
   # Static, so that it runs on every distribution and in an empty container.

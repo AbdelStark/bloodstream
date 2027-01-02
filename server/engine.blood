@@ -152,6 +152,8 @@ pub struct Engine {
     pub stats: Stats
     /// The stream whose note is flushed next.
     priv next_note: u64
+    /// The second in which a refusal for lack of permission was last written to the log.
+    priv denied_at: u64
 }
 
 /// What a server allows itself.
@@ -209,7 +211,7 @@ pub fn open_engine(move o: Setup, now: u64, mono: u64 = 0) -> Engine
     let e = Engine {
         dir: dir.clone(), sync, grants: o.grants, topics: [], damaged: [], next_id: 1, orphans: [], watchers: [], version: now,
         replicas: o.replicas, limits: o.limits, lineage,
-        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0,
+        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0, denied_at: 0,
     }
     if e.cluster is .Some(c) { e.lineage.id = c.file.id.clone() }
     for d in std.sys.Fs.list("$dir/streams")? {
@@ -288,7 +290,15 @@ pub fn Engine.handle(mut e: Engine, mut c: Conn, slot: u64, b: [u8], now: Now)
     }
     if refused is .Some(r) {
         e.stats.refused += 1
-        if r.code == .Unauthorized || r.code == .Forbidden { e.stats.denied += 1 }
+        if r.code == .Unauthorized || r.code == .Forbidden {
+            e.stats.denied += 1
+            // One line a second says enough, and a stranger cannot fill the disk with them.
+            if now.wall / 1_000_000 != e.denied_at {
+                e.denied_at = now.wall / 1_000_000
+                let who = if c.grant is .Some(g) { "the token ${e.grants[g].name}" } else { "a client without a valid token" }
+                log(.Warn, "refused $who: ${r.detail}. ${e.stats.denied} since the start")
+            }
+        }
         c.out.truncate(at)
         push_refusal(mut c.out, corr, r)
     } else {

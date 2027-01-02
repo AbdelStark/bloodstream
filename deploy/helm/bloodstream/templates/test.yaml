@@ -1,0 +1,39 @@
+# helm test: asks the cluster for its state, as a client of the same namespace.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "bloodstream.name" . }}-test
+  labels:
+    app.kubernetes.io/name: bloodstream-test
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  # Some network plugins let a new pod through only after some seconds.
+  restartPolicy: OnFailure
+  activeDeadlineSeconds: 60
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: info
+      image: {{ include "bloodstream.image" . }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      args: [info, -s, {{ include "bloodstream.servers" . | quote }}]
+      {{- if .Values.auth.existingSecret }}
+      env:
+        - name: BLOODSTREAM_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.auth.existingSecret }}
+              key: follow-token
+      {{- end }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]

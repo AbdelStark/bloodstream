@@ -1,0 +1,37 @@
+{{- $name := include "bloodstream.name" . }}
+# A name for each member. Clients take all of them and find the primary.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-peers
+  labels: {{- include "bloodstream.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  # The members look for each other before any of them is ready.
+  publishNotReadyAddresses: true
+  selector: {{- include "bloodstream.selector" . | nindent 4 }}
+  ports:
+    - name: client
+      port: 7433
+      targetPort: client
+---
+# Any member that is ready. Good for readers, and for Prometheus. Only the primary takes writes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "bloodstream.labels" . | nindent 4 }}
+    bloodstream/service: any
+  {{- with .Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector: {{- include "bloodstream.selector" . | nindent 4 }}
+  ports:
+    - name: client
+      port: 7433
+      targetPort: client
+    - name: metrics
+      port: 7434
+      targetPort: metrics

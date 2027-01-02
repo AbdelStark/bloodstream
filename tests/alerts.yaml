@@ -1,0 +1,68 @@
+# Run with: promtool test rules tests/alerts.yaml
+rule_files: [../deploy/helm/bloodstream/files/alerts.yaml]
+evaluation_interval: 15s
+tests:
+  # A healthy cluster with an election, a busy queue and a little traffic is silent.
+  - interval: 15s
+    input_series:
+      - { series: 'bloodstream_cluster_primary{job="b",instance="0"}', values: '1x40 0x200' }
+      - { series: 'bloodstream_cluster_primary{job="b",instance="1"}', values: '0x40 1x200' }
+      - { series: 'bloodstream_cluster_term{job="b",instance="0"}', values: '1x40 2x200' }
+      - { series: 'bloodstream_cluster_joined{job="b",instance="0"}', values: '1x240' }
+      - { series: 'bloodstream_cluster_member_connected{job="b",instance="0",member="1"}', values: '1x240' }
+      - { series: 'bloodstream_stream_failed{job="b",instance="0",stream="s"}', values: '0x240' }
+      - { series: 'bloodstream_streams_damaged{job="b",instance="0"}', values: '0x240' }
+      - { series: 'bloodstream_consumer_waiting{job="b",instance="0",stream="s",consumer="w"}', values: '5x240' }
+      - { series: 'bloodstream_consumer_pending{job="b",instance="0",stream="s",consumer="w"}', values: '3x240' }
+      - { series: 'bloodstream_stream_bytes{job="b",instance="0",stream="s"}', values: '50x240' }
+      - { series: 'bloodstream_max_bytes{job="b",instance="0"}', values: '100x240' }
+      - { series: 'bloodstream_connections{job="b",instance="0"}', values: '5x240' }
+      - { series: 'bloodstream_max_connections{job="b",instance="0"}', values: '100x240' }
+      - { series: 'bloodstream_connections_rejected_total{job="b",instance="0"}', values: '0x240' }
+      - { series: 'bloodstream_round_seconds_bucket{job="b",instance="0",le="0.001"}', values: '0+100x240' }
+      - { series: 'bloodstream_round_seconds_bucket{job="b",instance="0",le="0.25"}', values: '0+100x240' }
+      - { series: 'bloodstream_round_seconds_bucket{job="b",instance="0",le="+Inf"}', values: '0+100x240' }
+    promql_expr_test:
+      - expr: count(ALERTS) or vector(0)
+        eval_time: 59m
+        exp_samples: [{ labels: '{}', value: 0 }]
+  # Everything is wrong at once.
+  - interval: 15s
+    input_series:
+      - { series: 'bloodstream_cluster_primary{job="b",instance="0"}', values: '0x240' }
+      - { series: 'bloodstream_cluster_term{job="b",instance="0"}', values: '0+1x240' }
+      - { series: 'bloodstream_cluster_joined{job="b",instance="0"}', values: '0x240' }
+      - { series: 'bloodstream_cluster_member_connected{job="b",instance="0",member="1"}', values: '0x240' }
+      - { series: 'bloodstream_stream_failed{job="b",instance="0",stream="s"}', values: '1x240' }
+      - { series: 'bloodstream_follower_behind_bytes{job="b",instance="0",stream="s",follower="1"}', values: '100000000x240' }
+      - { series: 'bloodstream_consumer_waiting{job="b",instance="0",stream="s",consumer="w"}', values: '5x240' }
+      - { series: 'bloodstream_consumer_pending{job="b",instance="0",stream="s",consumer="w"}', values: '0x240' }
+      - { series: 'bloodstream_stream_bytes{job="b",instance="0",stream="s"}', values: '90x240' }
+      - { series: 'bloodstream_max_bytes{job="b",instance="0"}', values: '100x240' }
+      - { series: 'bloodstream_connections{job="b",instance="0"}', values: '95x240' }
+      - { series: 'bloodstream_max_connections{job="b",instance="0"}', values: '100x240' }
+      - { series: 'bloodstream_requests_denied_total{job="b",instance="0"}', values: '0+5x240' }
+      - { series: 'bloodstream_round_seconds_bucket{job="b",instance="0",le="0.1"}', values: '0x240' }
+      - { series: 'bloodstream_round_seconds_bucket{job="b",instance="0",le="0.25"}', values: '0+100x240' }
+      - { series: 'bloodstream_round_seconds_bucket{job="b",instance="0",le="+Inf"}', values: '0+100x240' }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 59m
+        exp_samples:
+          - { labels: '{alertname="BloodstreamNoPrimary"}', value: 1 }
+          - { labels: '{alertname="BloodstreamStreamOutOfService"}', value: 1 }
+          - { labels: '{alertname="BloodstreamMemberDown"}', value: 1 }
+          - { labels: '{alertname="BloodstreamMemberNotJoined"}', value: 1 }
+          - { labels: '{alertname="BloodstreamPrimaryChangesOften"}', value: 1 }
+          - { labels: '{alertname="BloodstreamFollowerBehind"}', value: 1 }
+          - { labels: '{alertname="BloodstreamSlowDisk"}', value: 1 }
+          - { labels: '{alertname="BloodstreamNearlyFull"}', value: 1 }
+          - { labels: '{alertname="BloodstreamConnectionsNearLimit"}', value: 1 }
+          - { labels: '{alertname="BloodstreamPermissionDenied"}', value: 1 }
+          - { labels: '{alertname="BloodstreamNobodyWorks"}', value: 1 }
+  # A member or a full cluster that is silent for a moment is not an alert yet.
+  - interval: 15s
+    input_series:
+      - { series: 'bloodstream_cluster_primary{job="b",instance="0"}', values: '0 1x20' }
+    alert_rule_test:
+      - { eval_time: 15s, alertname: BloodstreamNoPrimary, exp_alerts: [] }

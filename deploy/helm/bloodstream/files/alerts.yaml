@@ -1,0 +1,91 @@
+# Alerts for Prometheus. The chart puts them into a PrometheusRule, and everybody else can load this
+# file as it is. tests/alerts.yaml checks them.
+groups:
+  - name: bloodstream
+    rules:
+      - alert: BloodstreamNoPrimary
+        expr: max by (job) (bloodstream_cluster_primary) == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: The cluster {{ $labels.job }} has no primary, and nobody can publish.
+          description: A majority of the members must run and reach each other. /readyz of each member says what it waits for.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#no-primary
+      - alert: BloodstreamStreamOutOfService
+        expr: max by (job, instance, stream) (bloodstream_stream_failed) > 0 or max by (job, instance) (bloodstream_streams_damaged) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} has a stream out of service {{ $labels.stream }}"
+          description: The disk refused a write, or the files are damaged. The log of the server and "bloodstream verify" say which.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#a-stream-is-out-of-service
+      - alert: BloodstreamMemberDown
+        expr: max by (job, member) (bloodstream_cluster_member_connected) == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: No other member of {{ $labels.job }} reaches {{ $labels.member }}.
+          description: The cluster goes on without it. In a cluster of three, one more failure stops it.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#a-member-is-down
+      - alert: BloodstreamMemberNotJoined
+        expr: bloodstream_cluster_joined == 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} lost data and has not caught up for 30 minutes."
+          description: It does not vote until it has everything again. Large logs need their time. Do not replace another member before this one is back.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#a-member-does-not-catch-up
+      - alert: BloodstreamPrimaryChangesOften
+        expr: max by (job) (increase(bloodstream_cluster_term[1h])) > 5
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} had more than 5 elections in an hour."
+          description: The primary is too slow or hard to reach. Look at the disks, the CPU limits and the network, and think about a larger --election-ms.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#the-primary-changes-often
+      - alert: BloodstreamFollowerBehind
+        expr: max by (job, follower) (bloodstream_follower_behind_bytes) > 64 * 1024 * 1024
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.follower }} has been more than 64 MiB behind for 15 minutes."
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#a-follower-is-behind
+      - alert: BloodstreamSlowDisk
+        expr: histogram_quantile(0.99, sum by (job, instance, le) (rate(bloodstream_round_seconds_bucket[5m]))) > 0.1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: One round of {{ $labels.instance }} takes {{ $value | humanizeDuration }} at p99.
+          description: Most of a round is the flush of the disk. Every publisher waits for it.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#the-disk-is-slow
+      - alert: BloodstreamNearlyFull
+        expr: sum by (job, instance) (bloodstream_stream_bytes) / on (job, instance) (bloodstream_max_bytes > 0) > 0.85
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: The logs of {{ $labels.instance }} use {{ $value | humanizePercentage }} of --max-bytes.
+          description: Publishing is refused at 100 %. Set a retention, delete streams, or use a larger disk and raise the limit.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#the-disk-is-nearly-full
+      - alert: BloodstreamConnectionsNearLimit
+        expr: bloodstream_connections / bloodstream_max_connections > 0.9 or increase(bloodstream_connections_rejected_total[5m]) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} turns clients away, or is about to."
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#too-many-connections
+      - alert: BloodstreamPermissionDenied
+        expr: increase(bloodstream_requests_denied_total[10m]) > 20
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} refused more than 20 requests in 10 minutes for lack of permission."
+          description: A client has an old token or one with too few rights, or somebody is trying.
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#permission-denied
+      - alert: BloodstreamNobodyWorks
+        expr: >-
+          max by (job, stream, consumer) (min_over_time(bloodstream_consumer_waiting[15m])) > 0
+          and max by (job, stream, consumer) (max_over_time(bloodstream_consumer_pending[15m])) == 0
+          and max by (job, stream, consumer) (delta(bloodstream_consumer_waiting[15m])) >= 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.stream }}/{{ $labels.consumer }} has {{ $value }} messages waiting, and no worker has taken one for 15 minutes."
+          runbook_url: https://github.com/AbdelStark/bloodstream/blob/main/docs/runbooks.md#nobody-works

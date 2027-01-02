@@ -1,0 +1,13 @@
+bloodstream has {{ .Values.replicas }} members. They choose the primary among themselves once all of them run.
+
+Give clients all addresses, and they find the primary:
+
+  {{ include "bloodstream.servers" . }}
+
+Look at the cluster:
+
+  helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }} --logs
+{{- if not .Values.auth.existingSecret }}
+
+There are no tokens: everybody who reaches port 7433 can read, write and delete everything.
+{{- end }}

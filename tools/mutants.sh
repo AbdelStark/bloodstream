@@ -2,7 +2,7 @@
 # Breaks a copy of the stream code in one way at a time and expects the power-cut tests to notice.
 # A test suite that passes with the flush removed would prove nothing about the flush.
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bad=0
