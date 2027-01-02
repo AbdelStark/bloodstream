@@ -55,8 +55,19 @@ pub struct Delivered {
     pub addr: u64
 }
 
-/// A change to a consumer.
+/// Term `term` of a cluster begins with the record at `addr`.
+@derive(Copy)
+pub struct TermStart {
+    pub term: u64
+    pub addr: u64
+}
+
+/// A change to a consumer, or a note about the log itself.
 pub enum Event {
+    /// A new primary begins its term here. Not about a consumer.
+    Term { term: u64 }
+    /// The terms before this segment. Not about a consumer.
+    Terms { list: Vec<TermStart> }
     Create { config: ConsumerConfig, cursor: u64 }
     Delete
     /// Messages handed out under one lease. `cursor` also covers messages that were passed over.
@@ -131,6 +142,7 @@ pub fn apply_event(mut all: Map<str, Consumer>, name: str, move e: Event) {
         .Restore { consumer } => all.insert(name.clone(), move consumer),
         .Delete => { let _ = all.remove(name) },
         .Reset => all.clear(),
+        .Term { .. } | .Terms { .. } => {},
         other => {
             let .Some(i) = all.index_of_str_opt(name) else { return }
             all.with_value_mut(i) { mut c => c.apply(other) }
@@ -141,7 +153,7 @@ pub fn apply_event(mut all: Map<str, Consumer>, name: str, move e: Event) {
 /// Applies `e`. Events that concern the set of consumers change nothing here.
 pub fn Consumer.apply(mut c: Consumer, e: Event) {
     match e {
-        .Create { .. } | .Delete | .Reset | .Restore { .. } => {},
+        .Create { .. } | .Delete | .Reset | .Restore { .. } | .Term { .. } | .Terms { .. } => {},
         .Deliver { lease, deadline, cursor, items } => {
             for d in items {
                 let before = if c.pending.lookup(d.seq) is .Some(p) { p.attempts } else { 0 }
@@ -202,6 +214,17 @@ pub fn Event.encode(e: Event, mut out: std.bytes.Bytes) {
             for s in seqs { out.push_u64_le(s) }
         },
         .Reset => out.push_byte(7),
+        .Term { term } => {
+            out.push_byte(9)
+            out.push_u64_le(term)
+        },
+        .Terms { list } => {
+            out.push_byte(10)
+            for t in list {
+                out.push_u64_le(t.term)
+                out.push_u64_le(t.addr)
+            }
+        },
         .Restore { consumer } => {
             out.push_byte(8)
             consumer.encode(mut out)
@@ -262,6 +285,20 @@ pub fn Event.decode(b: [u8]) -> Option<Event> {
         },
         7 => .Reset,
         8 => .Restore { consumer: Consumer.decode(mut r)? },
+        9 => {
+            let term = r.u64_le()?
+            if term >= NUMBER_END { return .None }
+            .Term { term }
+        },
+        10 => {
+            let list: Vec<TermStart> = Vec.with_capacity(r.remaining() / 16)
+            while r.remaining() >= 16 {
+                let t = TermStart { term: r.u64_le()?, addr: r.u64_le()? }
+                if (t.term | t.addr) >= NUMBER_END { return .None }
+                list.push(t)
+            }
+            .Terms { list }
+        },
         _ => return .None,
     }
     if r.is_empty() { .Some(e) } else { .None }

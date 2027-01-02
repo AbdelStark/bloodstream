@@ -33,6 +33,10 @@ pub const OP_TOPICS: u8 = 13
 pub const OP_FOLLOW: u8 = 14
 /// Makes a follower the primary.
 pub const OP_PROMOTE: u8 = 15
+/// Between the members of a cluster: a question for a vote, a heartbeat of the primary, and bytes of a log.
+pub const OP_VOTE: u8 = 16
+pub const OP_BEAT: u8 = 17
+pub const OP_COPY: u8 = 18
 /// Set in the `op` of a reply.
 pub const OP_REPLY: u8 = 128
 /// The `op` of a refusal: `code: u16`, then a text.

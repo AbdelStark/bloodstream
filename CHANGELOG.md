@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0, not released
+
+- Clusters: three to nine servers with `--cluster` and `--node` choose their primary themselves, and replace it when it dies. A message is confirmed once a majority has it. `SIGTERM` hands over first. A member with an empty or a damaged disk copies everything and only then votes again.
+- `/readyz`, `/metrics` and `info` speak about the cluster.
+- `backup` with several addresses finds the primary.
+- Protocol: the requests `VOTE`, `BEAT` and `COPY`, and an optional last byte in `TOPICS`. Nothing changes for clients. Data of 0.1 opens as it is. Data of a cluster cannot be opened by 0.1.
+
 ## 0.1.1, 2027-01-02
 
 - Fixed: a server that found damage in the middle of the newest segment took it for a write that was cut off by a crash. It dropped everything after that place from the log, with a warning, confirmed messages included. Now it writes down how far each log was flushed, in a file `flushed` next to the log. If the log ends before that at the next start, the stream is out of service, `verify` reports the place, and nothing is changed. A follower copies the stream again.

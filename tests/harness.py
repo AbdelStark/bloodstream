@@ -3,6 +3,7 @@
 import os
 import resource
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,13 +25,15 @@ class Server:
 
     def start(self, file_limit=None):
         def limit():
+            # A limit for files is how these tests make writes fail.
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+            if file_limit:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
 
         self.process = subprocess.Popen(
             [PROGRAM, "serve", "--dir", self.dir.name, *(self.args if "--listen" in self.args else ("--listen", f"127.0.0.1:{self.port}", *self.args))],
             stderr=subprocess.PIPE, text=True, env={**os.environ, **(self.env or {})},
-            preexec_fn=limit if file_limit else None,
+            preexec_fn=limit,
         )
         self.log, self.metrics = [], 0
         while True:
@@ -89,6 +92,54 @@ def until(f, what, seconds=10):
 
 def follower_of(s, *args, **more):
     return Server("--follow", f"127.0.0.1:{s.port}", *args, **more)
+
+
+def free_ports(n):
+    socks = [socket.create_server(("127.0.0.1", 0)) for _ in range(n)]
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    return ports
+
+
+class Cluster:
+    """Servers that choose their primary themselves."""
+
+    def __init__(self, n=3, *args, first=None, **more):
+        self.ports = free_ports(n)
+        self.names = [f"n{i}" for i in range(n)]
+        self.spec = ",".join(f"{a}=127.0.0.1:{p}" for a, p in zip(self.names, self.ports))
+        self.args, self.more = args, more
+        self.servers = [self.server(i) for i in range(n)]
+
+    def server(self, i):
+        return Server("--listen", f"127.0.0.1:{self.ports[i]}", "--cluster", self.spec, "--node", self.names[i], *self.args, **self.more)
+
+    def primary(self, token=""):
+        """The server that says it is the primary, or None."""
+        for s in self.servers:
+            if s.process.poll() is not None:
+                continue
+            try:
+                with s.client(timeout=2, token=token) as c:
+                    if not c.follower:
+                        return s
+            except (OSError, bs.Lost):
+                pass
+        return None
+
+    def led(self, token="", seconds=15):
+        return until(lambda: self.primary(token), "a primary", seconds)
+
+    def client(self, **more):
+        return bs.connect([f"127.0.0.1:{p}" for p in self.ports], **more)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for s in self.servers:
+            s.__exit__()
 
 
 def everything(c, stream="a", start=1):

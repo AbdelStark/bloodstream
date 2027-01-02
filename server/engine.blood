@@ -5,7 +5,7 @@
 /// in `Conn.out` be sent.
 namespace bloodstream.server
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.2.0"
 
 /// Bytes of `Conn.out` up to `end` may be sent once enough followers have stream `topic` up to `addr`.
 @derive(Copy)
@@ -47,6 +47,8 @@ pub struct Conn {
     pub since: u64
     /// This is our connection to the primary, and `inbox` holds its answers.
     pub upstream: bool
+    /// The same to this member of the cluster.
+    pub member: Option<u64>
     /// Where the last fetch of this client ended.
     priv topic: u64
     priv place: Place
@@ -61,7 +63,7 @@ pub fn Conn.new(fd: i32, gen: u64) -> Conn {
     Conn {
         fd, gen, inbox: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), sent: 0, broken: false, blocked: false,
         draining: false, held: false, choked: false,
-        digest: [], grant: .None, safe: 0, holds: [], web: false, since: 0, upstream: false, topic: 0, place: Place { seq: 0, addr: 0 }, parked: 0, wrote: [],
+        digest: [], grant: .None, safe: 0, holds: [], web: false, since: 0, upstream: false, member: .None, topic: 0, place: Place { seq: 0, addr: 0 }, parked: 0, wrote: [],
     }
 }
 
@@ -71,7 +73,9 @@ priv enum Want {
     /// A follower waits for bytes of the log.
     Ship { addr: u64, max_bytes: u64 }
     /// A follower waits for a change of the list of streams.
-    Topics { version: u64 }
+    Topics { version: u64, member: bool }
+    /// A member of the cluster waits for bytes, or for the news that more is confirmed than `commit`.
+    Copy { addr: u64, max_bytes: u64, commit: u64 }
 }
 
 /// A request that could not be answered at once.
@@ -95,6 +99,12 @@ priv struct Topic {
     wake: u64
     /// What each follower has on its disk.
     acks: Vec<Ack>
+    /// In a cluster: the address after the record that began our term.
+    begun: u64
+    /// Where the roster lists this stream. Nothing in it is confirmed before that is.
+    listed: u64
+    /// The stream is deleted. Its files go when the roster is confirmed up to here.
+    doomed: Option<u64>
 }
 
 /// Follower `id` has the log up to `addr`.
@@ -103,6 +113,8 @@ priv struct Ack {
     addr: u64
     /// When it last asked, in monotonic milliseconds.
     heard: u64
+    /// Whether a confirmation may rest on it.
+    counts: bool
 }
 
 /// The time, read once for each round.
@@ -134,7 +146,12 @@ pub struct Engine {
     priv lineage: Lineage
     /// The copying from the primary, if this server is a follower.
     priv source: Option<Source>
+    priv cluster: Option<Cluster>
+    /// This server was started without a cluster.
+    priv cluster_open: bool
     pub stats: Stats
+    /// The stream whose note is flushed next.
+    priv next_note: u64
 }
 
 /// What a server allows itself.
@@ -164,6 +181,7 @@ pub struct Setup {
     pub limits: Limits = Limits {}
     /// Copy another server instead of taking writes.
     pub follow: bool = false
+    pub cluster: Option<Membership> = .None
 }
 
 /// Requests that one client may leave waiting.
@@ -172,27 +190,37 @@ priv const MAX_PARKED: u64 = 1024
 priv const MAX_REPLY: u64 = 8_388_608
 
 /// Opens every stream below `dir`.
-pub fn open_engine(move o: Setup, now: u64) -> Engine
+pub fn open_engine(move o: Setup, now: u64, mono: u64 = 0) -> Engine
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Damaged }
 {
     let dir = o.dir.clone()
     // A follower flushes before it says that it has something, whatever the primary does.
-    let sync = if o.follow { Sync.Always } else { o.sync }
+    let sync = if o.follow || o.cluster is .Some(_) { Sync.Always } else { o.sync }
     std.sys.Fs.make_dir_all("$dir/streams")?
+    let cluster: Option<Cluster> = .None
+    if o.cluster is .Some(m) {
+        if std.sys.Fs.exists("$dir/lineage.json")? && !is_primary_data(dir)? { fail Damaged { what: "$dir belongs to a follower. A member needs an empty directory or that of a primary" } }
+        cluster = .Some(open_cluster(dir, m, mono)?)
+    } else if std.sys.Fs.exists("$dir/cluster.json")? {
+        fail Damaged { what: "$dir belongs to a member of a cluster. Start it with --cluster, or read in docs/operations.md how to take it out" }
+    }
     let lineage = open_lineage(dir, o.follow)?
     let node = lineage.node.clone()
     let e = Engine {
         dir: dir.clone(), sync, grants: o.grants, topics: [], damaged: [], next_id: 1, orphans: [], watchers: [], version: now,
         replicas: o.replicas, limits: o.limits, lineage,
-        source: if o.follow { .Some(new_source(node)) } else { .None }, stats: Stats {},
+        source: if o.follow || cluster is .Some(_) { .Some(new_source(node)) } else { .None }, cluster_open: cluster is .None, cluster, stats: Stats {}, next_note: 0,
     }
+    if e.cluster is .Some(c) { e.lineage.id = c.file.id.clone() }
     for d in std.sys.Fs.list("$dir/streams")? {
-        if !bloodstream.is_name(d.name) || !std.sys.Fs.exists("$dir/streams/${d.name}/stream.json")? { continue }
+        if (!bloodstream.is_name(d.name) && (d.name != ROSTER || e.cluster is .None)) || !std.sys.Fs.exists("$dir/streams/${d.name}/stream.json")? { continue }
         let s = open_stream("$dir/streams/${d.name}", d.name, sync, now) catch {
             Damaged { what } => {
-                // The other streams are fine. A follower copies this one again.
+                // The other streams are fine. A follower copies this one again, if it still exists.
                 log(.Error, "stream ${d.name} is out of service: $what")
-                if !o.follow { e.damaged.push(d.name.clone()) }
+                if std.mem.take(mut e.cluster) is .Some(held) { let c = held; unjoin(mut e, mut c)?; e.cluster = .Some(c) }
+                else if !o.follow { e.damaged.push(d.name.clone()); continue }
+                put_away(dir, "$dir/streams/${d.name}", d.name, now)?
                 continue
             },
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
@@ -208,9 +236,9 @@ pub fn open_engine(move o: Setup, now: u64) -> Engine
 }
 
 priv fn add_topic(mut e: Engine, move s: Stream) {
-    if e.replicas > 0 && e.source is .None { s.gate(true) }
+    if (e.replicas > 0 && e.source is .None) || !e.cluster_open { s.gate(true) }
     e.version += 1
-    e.topics.push(Topic { id: e.next_id, stream: move s, waiters: [], stir: false, wake: std.u64.MAX, acks: [] })
+    e.topics.push(Topic { id: e.next_id, stream: move s, waiters: [], stir: false, wake: std.u64.MAX, acks: [], begun: 0, listed: 0, doomed: .None })
     e.next_id += 1
 }
 
@@ -227,7 +255,9 @@ pub fn Engine.close(move e: Engine) -> bool needs { std.sys.Fs } {
 }
 
 priv fn find_topic(e: Engine, name: [u8]) -> u64 fails { Refused } {
-    for i in 0..e.topics.len() { if std.bytes.eq(e.topics[i].stream.name, name) { return i } }
+    for i in 0..e.topics.len() {
+        if std.bytes.eq(e.topics[i].stream.name, name) && e.topics[i].doomed is .None && name != std.bytes.of_str(ROSTER) { return i }
+    }
     for d in e.damaged { if std.bytes.eq(d, name) { fail refuse(.Storage, "the files of the stream are damaged") } }
     fail refuse(.NotFound, "stream")
 }
@@ -280,7 +310,7 @@ priv fn push_refusal(mut out: std.bytes.Bytes, corr: u32, r: Refused) {
 
 /// Does what the request asks and appends the body of the answer. Answers whether it was parked instead.
 priv fn dispatch(mut e: Engine, mut c: Conn, slot: u64, corr: u32, op: u8, b: [u8], now: Now) -> bool
-    needs { std.sys.Fs, std.sys.Random } fails { Refused, std.sys.IoError, Damaged }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Refused, std.sys.IoError, Damaged }
 {
     let r = std.bytes.Reader.new(b[bloodstream.FRAME_HEADER..b.len()])
     if op == bloodstream.OP_HELLO {
@@ -299,13 +329,15 @@ priv fn dispatch(mut e: Engine, mut c: Conn, slot: u64, corr: u32, op: u8, b: [u
         return false
     }
     if e.grants.len() > 0 && c.grant is .None { fail refuse(.Unauthorized, "say hello with a token first") }
-    if op > bloodstream.OP_PROMOTE { fail refuse(.BadRequest, "unknown operation") }
+    if op > bloodstream.OP_COPY { fail refuse(.BadRequest, "unknown operation") }
     if c.grant is .Some(g) {
         if !e.grants[g].role.allows(op) { fail refuse(.Forbidden, "this token may not do that") }
-        let whole = op == bloodstream.OP_TOPICS || op == bloodstream.OP_FOLLOW || op == bloodstream.OP_PROMOTE
+        let whole = op == bloodstream.OP_TOPICS || op == bloodstream.OP_FOLLOW || op >= bloodstream.OP_PROMOTE
         if whole && !e.grants[g].streams.is_empty() { fail refuse(.Forbidden, "this token is not good for all streams") }
     }
+    if op > bloodstream.OP_PROMOTE { return answer_member(mut e, mut c, slot, corr, op, mut r, now)? }
     if op == bloodstream.OP_PROMOTE {
+        if e.is_clustered() { fail refuse(.BadRequest, "the members of a cluster choose the primary") }
         e.promote(now)?
         return false
     }
@@ -329,6 +361,10 @@ priv fn dispatch(mut e: Engine, mut c: Conn, slot: u64, corr: u32, op: u8, b: [u
     }
     let i = find_topic(e, name)?
     if e.topics[i].stream.failed { fail refuse(.Storage, "the stream is closed after a disk error") }
+    if op == bloodstream.OP_STREAM_DELETE && e.is_clustered() {
+        delete_listed(mut e, mut c, i)?
+        return false
+    }
     if op == bloodstream.OP_STREAM_DELETE {
         let t = e.topics.swap_remove(i) catch { std.NotFound {} => fail bad() }
         e.version += 1
@@ -445,7 +481,8 @@ priv fn create(mut e: Engine, mut c: Conn, name: str, mut r: std.bytes.Reader, n
     if config.segment_bytes < 65_536 || config.segment_bytes > 4_294_967_296 { fail refuse(.BadRequest, "segment size") }
     if !has_sane_times(config) { fail refuse(.BadRequest, "stream limits") }
     if has_topic(e, name) { fail refuse(.Exists, "stream") }
-    if e.topics.len() >= e.limits.max_streams { fail refuse(.Full, "the server keeps ${e.limits.max_streams} streams at most") }
+    if e.stream_count() >= e.limits.max_streams { fail refuse(.Full, "the server keeps ${e.limits.max_streams} streams at most") }
+    if e.is_clustered() { create_listed(mut e, mut c, name, config, now)?; return }
     add_topic(mut e, create_stream("${e.dir}/streams/$name", name, config, e.sync, now.wall)?)
     c.wrote.push(e.next_id - 1)
 }
@@ -517,8 +554,8 @@ priv fn park(mut t: Topic, mut c: Conn, slot: u64, corr: u32, until: u64, move w
 
 /// Commits what the round wrote and answers the requests that can be answered now. Answers the
 /// monotonic time in milliseconds at which there is more to do, `now.mono` for at once.
-pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
-    let next = std.u64.MAX
+pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let next = steer(mut e, mut conns, now)
     for w in move std.mem.take(mut e.orphans) {
         if !is_there(conns, w) { continue }
         push_refusal(mut conns[w.slot].out, w.corr, refuse(.NotFound, "stream"))
@@ -534,14 +571,14 @@ pub fn Engine.settle_round(mut e: Engine, mut conns: Vec<Conn>, now: Now) -> u64
             continue
         }
         commit_topic(mut e.topics[i], mut conns)
-        let n = answer(mut e.topics[i], mut conns, now)
+        let n = answer(mut e.topics[i], mut conns, now, e.cluster is .Some(_))
         e.stats.delivered += n
         // Leases that were handed out, and dead letters.
         let end = e.topics[i].stream.local_end()
         commit_topic(mut e.topics[i], mut conns)
         if e.topics[i].stream.local_end() != end {
             // Followers that were looked at before have something to get after all.
-            for w in e.topics[i].waiters { if w.want is .Ship { .. } { e.topics[i].stir = true; e.topics[i].wake = now.mono } }
+            for w in e.topics[i].waiters { if w.want is .Ship { .. } || w.want is .Copy { .. } { e.topics[i].stir = true; e.topics[i].wake = now.mono } }
         }
         next = std.num.min(next, e.topics[i].wake)
     }
@@ -592,7 +629,7 @@ priv fn is_there(conns: Vec<Conn>, w: Waiter) -> bool {
 
 /// Answers the waiters of `t` that have something to get or whose time is up, and answers how many
 /// messages workers received.
-priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now, clustered: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
     let delivered: u64 = 0
     let hot = false
     let wake = std.u64.MAX
@@ -605,6 +642,7 @@ priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.
         let op = match w.want {
             .Fetch { .. } => bloodstream.OP_FETCH, .Pull { .. } => bloodstream.OP_PULL,
             .Ship { .. } => bloodstream.OP_FOLLOW, .Topics { .. } => bloodstream.OP_TOPICS,
+            .Copy { .. } => bloodstream.OP_COPY,
         }
         let _ = bloodstream.begin_frame(mut conns[w.slot].out, w.corr, op | bloodstream.OP_REPLY)
         let over = now.mono >= w.until
@@ -629,7 +667,11 @@ priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.
                     again = got.1
                     got.0 > 0 || over
                 },
-                .Ship { addr, max_bytes } => ship_reply(mut t.stream, addr, max_bytes, mut conns[w.slot].out)? || over,
+                .Ship { addr, max_bytes } => {
+                    let end = if clustered { std.num.min(t.stream.seen.addr, t.stream.shippable()) } else { t.stream.shippable() }
+                    ship_reply(mut t.stream, addr, max_bytes, end, mut conns[w.slot].out)? || over
+                },
+                .Copy { addr, max_bytes, commit } => copy_reply(mut t.stream, addr, max_bytes, commit, mut conns[w.slot].out)? || over,
                 .Topics { .. } => true,
             }
         } catch {
@@ -714,13 +756,29 @@ pub fn Engine.tidy(mut e: Engine, now: Now, flush_due: bool) needs { std.sys.Fs,
         }
         if done is .Err(err) { let _ = storage("stream ${t.stream.name}: ${err.path}: ${err.kind.message()}") }
     }
+    // Each note is a flush of its own, so only some streams get one, and the next ones next time.
+    if !flush_due { return }
+    let n = e.topics.len()
+    let left = NOTES_MOST
+    for k in 0..n {
+        if left == 0 { break }
+        let i = (e.next_note + k) % n
+        if e.topics[i].stream.settle_note() { left -= 1; if left == 0 { e.next_note = i + 1 } }
+    }
 }
+
+/// Notes about flushed logs that are flushed themselves in one round of housekeeping.
+priv const NOTES_MOST: u64 = 8
 
 /// Whether the server copies another one.
 pub fn Engine.is_follower(e: Engine) -> bool { e.source is .Some(_) }
 
 /// How many streams there are.
-pub fn Engine.stream_count(e: Engine) -> u64 { e.topics.len() }
+pub fn Engine.stream_count(e: Engine) -> u64 {
+    let n: u64 = 0
+    for t in e.topics { if t.stream.name != ROSTER { n += 1 } }
+    n
+}
 
 /// Whether `c` has shown a good token, or needs none.
 pub fn Engine.is_known(e: Engine, c: Conn) -> bool { e.grants.is_empty() || c.grant is .Some(_) }

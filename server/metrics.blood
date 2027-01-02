@@ -50,6 +50,7 @@ pub fn Engine.trouble(e: Engine, connected: bool, now: Now) -> str {
             if fresh < e.replicas { return "stream ${t.stream.name} waits for followers: $fresh of ${e.replicas}" }
         }
     }
+    if e.is_clustered() { return cluster_trouble(e, now) }
     if e.source is .Some(s) {
         if !connected { return "no connection to the primary" }
         if s.version == 0 { return "the copy has not begun" }
@@ -87,7 +88,14 @@ priv fn metrics(l: Loop, e: Engine, now: Now) -> str {
     single(mut out, "requests_denied_total", "counter", "Requests that were refused for lack of permission.", e.stats.denied)
     single(mut out, "messages_published_total", "counter", "Messages stored.", e.stats.published)
     single(mut out, "messages_delivered_total", "counter", "Messages handed to workers, each attempt counted.", e.stats.delivered)
-    if e.source is .Some(_) { single(mut out, "primary_connected", "gauge", "1 if there is a connection to the primary.", if l.upstream is .Some(_) && !l.dialing { 1 } else { 0 }) }
+    if cluster_info(e) is .Some(c) {
+        single(mut out, "cluster_term", "gauge", "Number of elections so far. It grows when the primary changes.", c.term)
+        single(mut out, "cluster_primary", "gauge", "1 if this server is the primary of the cluster.", if c.primary == c.node { 1 } else { 0 })
+        single(mut out, "cluster_has_primary", "gauge", "1 if this server knows a primary, itself included.", if c.primary.is_empty() { 0 } else { 1 })
+        single(mut out, "cluster_joined", "gauge", "1 if this server votes. 0 after it lost data, until it has all of it again.", if c.joined { 1 } else { 0 })
+        family(mut out, "cluster_member_connected", "gauge", "1 if this server has a connection to the member.")
+        for m in c.members { if m.name != c.node { out.push("bloodstream_cluster_member_connected{member=\"${m.name}\"} ${if m.connected { 1u64 } else { 0u64 }}\n") } }
+    } else if e.source is .Some(_) { single(mut out, "primary_connected", "gauge", "1 if there is a connection to the primary.", if l.upstream is .Some(_) && !l.dialing { 1 } else { 0 }) }
 
     family(mut out, "round_seconds", "histogram", "Time for one round of the loop: read, commit, answer.")
     let sum: u64 = 0
