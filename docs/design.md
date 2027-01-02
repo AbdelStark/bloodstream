@@ -17,11 +17,11 @@ The price is that a history read is random access. For long runs on a cold disk 
 One thread does all the work, in rounds:
 
 1. Read what has arrived on every socket, and put what it writes into the buffers of the streams.
-2. For each stream that has something new: one write, one flush.
+2. For each stream that has something new: one write and one flush. The flushes of all streams run at the same time.
 3. Answer the requests that wait for messages. Leases that were handed out are events too, and are committed before the answer leaves.
 4. Send.
 
-Nothing is sent before step 4, so an answer can never be ahead of its commit. While a flush runs, requests pile up in the sockets and share the next one. That is why there is no batching delay to set.
+Nothing is sent to a client before step 4, so an answer can never be ahead of its commit. While a flush runs, requests pile up in the sockets and share the next one. That is why there is no batching delay to set.
 
 If a commit fails, nobody can know what is on the disk. The connections that wrote to that stream in this round are closed without an answer, and the stream stays shut until the server starts again and reads what is really there.
 
@@ -54,7 +54,7 @@ A commit on a server with `--replicas n` goes through two gates. The first is th
 
 After a restart such a primary does not know what its followers have. It shows nothing until they have said so.
 
-The primary sends only what it has flushed. Otherwise a power cut could leave a follower with more than its primary.
+Without a cluster, the primary sends only what it has flushed. Otherwise a power cut could leave a follower with more than its primary.
 
 **Who is the primary** is decided outside, unless the servers form a cluster (see below). They guard against mistakes instead: every promotion starts a lineage, a random number, and remembers the ones before it. A follower copies only within its lineage or from one that continues it, and every question carries a checksum of the last bytes before the address. Records have a time and a checksum, so logs that took different ways do not agree there. A primary is never turned into a follower with its old data, because its log can have an end that was never confirmed.
 
@@ -67,6 +67,8 @@ Three to nine servers can choose the primary themselves. The protocol is a relat
 **The winner fetches before it leads.** Since every stream has its own log, no member needs to have the best copy of all of them. A vote therefore comes with a list: for every stream, the last term and the length of the log. The winner takes the best copy of each stream from its voters, which means the later last term and then the longer log. Anything that was confirmed is on a majority, every majority shares a member with the voters, and so the best copy has it. Then the winner writes a record with its term into every log and begins.
 
 **What is confirmed.** A commit counts once a majority has it on the disk, and only if the record of the current term is before it. Without the second rule a message from an old term could be confirmed and then lost in a later election.
+
+**The disks work at the same time.** The primary of a cluster writes a commit, sends it to the others, and only then waits for its own flush. So a confirmation takes about one flush and not two, one after the other. It is still given only after the primary and enough others have flushed. If the primary loses power in between, others can have more of the log than it has itself. Then it is an ordinary member with a shorter log, and the rules of elections deal with that. Without a cluster there are no terms, so there the old rule stays: a primary sends only what it has flushed.
 
 **Logs that went apart.** A member that was the primary can have an end that nobody else has. It asks the new primary to go on from its address, with the last term and a checksum of its log. If they do not fit, the answer names the place where the two logs part, and the member cuts there. What it cuts was never confirmed.
 

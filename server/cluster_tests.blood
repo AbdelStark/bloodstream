@@ -108,8 +108,23 @@ priv fn carry(mut w: World, mut t: std.Tape, from: u64, a: u64, to: u64, b: u64)
     }
 }
 
+/// What a server does once its disk is done.
+priv fn end_round(mut w: World, mut t: std.Tape, i: u64, move e: Engine, now: Now) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Damaged } {
+    let _ = e.settle_round(mut w.nodes[i].conns, now)
+    if t.pick(50) == 0 { e.tidy(now, true) }
+    // Readers are never shown anything that is taken back.
+    for x in e.topics {
+        let key = "$i ${x.stream.uid}"
+        let before = w.shown.get(key) ?? 0
+        if x.stream.seen.addr > before { w.shown.insert(key, x.stream.seen.addr) }
+    }
+    let dead = e.must_end()
+    w.nodes[i].engine = .Some(e)
+    if !dead.is_empty() { fail Damaged { what: "n$i: $dead" } }
+}
+
 /// One round of every server, and 5 milliseconds.
-priv fn tick_all(mut w: World, mut t: std.Tape) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Damaged } {
+priv fn tick_all(mut w: World, mut t: std.Tape) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.sim.Disk } fails { Damaged } {
     w.mono += 5
     let n = w.nodes.len()
     for i in 0..n {
@@ -134,6 +149,7 @@ priv fn tick_all(mut w: World, mut t: std.Tape) needs { std.sys.Fs, std.sys.Rand
         if !w.slow.contains(from * 16 + to) || t.pick(30) == 0 { carry(mut w, mut t, from, a, to, b) }
         if !w.slow.contains(to * 16 + from) || t.pick(30) == 0 { carry(mut w, mut t, to, b, from, a) }
     }
+    let busy: Vec<u64> = []
     for i in 0..n {
         let .Some(e) = std.mem.take(mut w.nodes[i].engine) else { continue }
         // Sometimes a server is slow.
@@ -141,17 +157,29 @@ priv fn tick_all(mut w: World, mut t: std.Tape) needs { std.sys.Fs, std.sys.Rand
         let now = now_of(w, i)
         e.set_time(now)
         for s in 0..w.nodes[i].conns.len() { if w.nodes[i].conns[s].fd >= 0 { work(mut w.nodes[i].conns[s], s, mut e, now) } }
-        let _ = e.settle_round(mut w.nodes[i].conns, now)
-        if t.pick(50) == 0 { e.tidy(now, true) }
-        // Readers are never shown anything that is taken back.
-        for x in e.topics {
-            let key = "$i ${x.stream.uid}"
-            let before = w.shown.get(key) ?? 0
-            if x.stream.seen.addr > before { w.shown.insert(key, x.stream.seen.addr) }
+        if e.begin_round(mut w.nodes[i].conns, now) && t.pick(3) == 0 {
+            // The others get the log, and can be done with it while the disk of this server is at work.
+            w.nodes[i].engine = .Some(e)
+            for k in 0..w.wires.len() {
+                let x = w.wires[k]
+                if x.member is .None { continue }
+                if x.from == i && !is_cut(w, i, x.to) { carry(mut w, mut t, i, x.a, x.to, x.b) }
+                if x.to == i && !is_cut(w, i, x.from) { carry(mut w, mut t, i, x.b, x.from, x.a) }
+            }
+            busy.push(i)
+            continue
         }
-        let dead = e.must_end()
-        w.nodes[i].engine = .Some(e)
-        if !dead.is_empty() { fail Damaged { what: "n$i: $dead" } }
+        end_round(mut w, mut t, i, move e, now)?
+    }
+    if !busy.is_empty() && t.pick(60) == 0 {
+        // The power goes while the others have what the primary has not flushed.
+        for i in 0..n { kill(mut w, i) }
+        let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1_000_000) }) catch { std.sys.IoError { .. } => fail Damaged { what: "no power cut" } }
+    }
+    for i in busy {
+        let .Some(e) = std.mem.take(mut w.nodes[i].engine) else { continue }
+        let now = now_of(w, i)
+        end_round(mut w, mut t, i, move e, now)?
     }
     hear_clients(mut w)
     for i in 0..n {
@@ -251,7 +279,7 @@ priv fn others_are_well(w: World, who: u64) -> bool {
 }
 
 /// Ends all trouble, waits until the cluster is whole, and compares it with what clients were told.
-priv fn judge(mut w: World, mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Damaged } {
+priv fn judge(mut w: World, mut t: std.Tape) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, Damaged } {
     w.cuts.clear()
     w.slow.clear()
     for i in 0..w.nodes.len() { w.nodes[i].frozen = false; if w.nodes[i].engine is .None { boot(mut w, i)? } }
@@ -295,7 +323,7 @@ priv fn new_world(n: u64) -> World {
 }
 
 /// Up to `most` rounds with clients at work, and servers that are started again if `mend` allows it.
-priv fn clients_work(mut w: World, mut t: std.Tape, most: u64, mend: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Damaged } {
+priv fn clients_work(mut w: World, mut t: std.Tape, most: u64, mend: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, Damaged } {
     let n = w.nodes.len()
     for _step in 0..t.pick(most) + 1 {
         let some = std.num.max(w.names, 1)
@@ -311,7 +339,7 @@ priv fn clients_work(mut w: World, mut t: std.Tape, most: u64, mend: bool) needs
 }
 
 /// Runs until there is a primary, but not for ever.
-priv fn until_led(mut w: World, mut t: std.Tape) -> Option<u64> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Damaged } {
+priv fn until_led(mut w: World, mut t: std.Tape) -> Option<u64> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.sim.Disk } fails { Damaged } {
     for _step in 0u64..400 {
         if primary_of(w) is .Some(p) { return .Some(p) }
         tick_all(mut w, mut t)?

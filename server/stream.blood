@@ -83,6 +83,9 @@ pub struct Stream {
     pub unsynced: bool
     /// A piece of a copy was written and not flushed yet. Nobody may hear of it before that.
     priv landing: bool
+    /// The tail is in the file, and `end_commit` has not run. `waits` says whether that needs a flush.
+    priv written: bool
+    priv waits: bool
     /// The tail holds something that must be on the disk before it is shown.
     pub must_sync: bool
     /// The terms of a cluster that wrote this log, oldest first. What came before the first one has term 0.
@@ -188,7 +191,7 @@ pub fn open_stream(dir: str, name: str, sync: Sync, now: u64) -> Stream
         subjects: std.SecureMap.new()?, ids: std.SecureMap.new()?, ids_before: std.SecureMap.new()?, ids_since: now,
         consumers: Map.new(), places: Map.new(),
         next_lease: now, seen: Place { seq: 0, addr: 0 }, gated: false, waiting: [], flushed: 0, mark: -1, marked: 0, uid, torn: 0,
-        unsynced: false, landing: false, must_sync: false, terms: [], failed: false, scratch: std.bytes.Bytes.new(),
+        unsynced: false, landing: false, written: false, waits: false, must_sync: false, terms: [], failed: false, scratch: std.bytes.Bytes.new(),
     }
     let safe = flushed_before(dir)?
     for i in 0..bases.len() {
@@ -461,25 +464,36 @@ pub fn Stream.begin_commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.I
         s.failed = true
         fail e
     }
+    s.written = true
+    s.waits = s.sync == .Always && (s.must_sync || s.gated)
 }
 
 /// Whether what is being committed needs a flush.
-pub fn Stream.must_wait(s: Stream) -> bool { s.tail.len() != 0 && s.sync == .Always && (s.must_sync || s.gated) }
+pub fn Stream.must_wait(s: Stream) -> bool { s.written && s.waits }
 
-/// The last part of `commit`, once the file was flushed if it must be.
-pub fn Stream.end_commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if s.tail.len() == 0 { return }
-    let i = s.segments.len() - 1
-    let wait = s.must_wait()
-    s.segments[i].len += s.tail.len()
+/// Makes what was written part of the log, before the flush. Only for a stream that shows nothing
+/// before others have confirmed it: a primary sends the log to them while its own disk is at work.
+pub fn Stream.advance(mut s: Stream) {
+    if !s.written || s.tail.len() == 0 { return }
+    s.segments[s.segments.len() - 1].len += s.tail.len()
     s.tail_addr += s.tail.len()
     s.tail.clear()
     if s.tail.cap() > 33_554_432 { s.tail = std.bytes.Bytes.new() }
     s.must_sync = false
-    s.unsynced = !wait
-    if wait { note_flushed(mut s) }
+    s.unsynced = true
     show(mut s)
-    if s.segments[i].len >= s.config.segment_bytes { roll(mut s)? }
+}
+
+/// The last part of `commit`, once the file was flushed if it must be.
+pub fn Stream.end_commit(mut s: Stream) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.written { return }
+    s.advance()
+    s.written = false
+    if s.waits {
+        s.unsynced = false
+        note_flushed(mut s)
+    }
+    if s.segments[s.segments.len() - 1].len >= s.config.segment_bytes { roll(mut s)? }
 }
 
 /// Everything up to the end of the files was committed: readers may see it, now or once it is confirmed.

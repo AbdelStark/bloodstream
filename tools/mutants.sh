@@ -51,12 +51,12 @@ rule vote-without-data '        cl.file.id = id.clone()
         e.lineage.id = id' '        cl.file.id = id.clone()
         cl.file.joined = true
         e.lineage.id = id'
-rule join-at-once '    if k.life.is_empty() { return false }' '    if k.life.is_empty() { return false } else { return true }' 10900:100
+rule join-at-once '    if k.life.is_empty() { return false }' '    if k.life.is_empty() { return false } else { return true }' 40450:60
 rule vote-after-damage '    c.file.joined = false
 ' ''
 rule delete-at-once '{ at <= seen }' '{ true }'
 rule new-term-for-deleted 't.begun = std.u64.MAX; continue }' 't.begun = t.stream.begin_term(cl.file.term); continue }'
-rule confirm-before-listed '    if t.listed > roster { return }
+rule confirm-before-listed '    if t.listed > roster || t.stream.failed { return }
 ' '' 1
 rule answer-after-the-fall 'for c in mut conns { if c.fd != -1 && !c.upstream &&' 'for c in mut conns { if c.fd == -7 && !c.upstream &&'
 wait

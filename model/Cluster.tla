@@ -106,7 +106,7 @@ Begin(c) ==
   /\ role[c] = "adopting" /\ missing[c] = {}
   /\ log' = [log EXCEPT ![c] = [s \in Streams |-> Append(@[s], [term |-> term[c], id |-> 0])]]
   /\ role' = [role EXCEPT ![c] = "primary"]
-  /\ acks' = [acks EXCEPT ![c] = [s \in Streams |-> [n \in Nodes |-> IF n = c THEN Len(log[c][s]) + 1 ELSE 0]]]
+  /\ acks' = [acks EXCEPT ![c] = [s \in Streams |-> [n \in Nodes |-> 0]]]
   /\ ballots' = [ballots EXCEPT ![c] = [v \in Nodes |-> None]]
   /\ UNCHANGED <<term, voted, joined, missing, goals, committed, writes, losses>>
 
@@ -114,8 +114,14 @@ Write(p, s) ==
   /\ role[p] = "primary" /\ writes < MaxWrites
   /\ writes' = writes + 1
   /\ log' = [log EXCEPT ![p][s] = Append(@, [term |-> term[p], id |-> writes + 1])]
-  /\ acks' = [acks EXCEPT ![p][s][p] = Len(log[p][s]) + 1]
-  /\ UNCHANGED <<term, voted, joined, role, ballots, missing, goals, committed, losses>>
+  /\ UNCHANGED <<term, voted, joined, role, ballots, missing, acks, goals, committed, losses>>
+
+(* The others can copy a record before the disk of the primary is done with it. The primary counts
+   itself only from here on. A primary that does anything but lead has flushed before. *)
+Flush(p, s) ==
+  /\ role[p] = "primary" /\ acks[p][s][p] # Len(log[p][s])
+  /\ acks' = [acks EXCEPT ![p][s][p] = Len(log[p][s])]
+  /\ UNCHANGED <<term, voted, joined, log, role, ballots, missing, goals, committed, writes, losses>>
 
 (* A follower copies from the primary of its term. It learns of a later term from the primary. *)
 Copy(n, p, s) ==
@@ -156,6 +162,17 @@ Restart(n) ==
   /\ Forget(n)
   /\ UNCHANGED <<term, voted, joined, log, goals, committed, writes, losses>>
 
+(* A primary loses power, and with it what it had not flushed. Of the record that it began its term
+   with nothing is left either, if that was not flushed. *)
+PowerCut(p) ==
+  /\ role[p] = "primary" /\ \E s \in Streams : acks[p][s][p] < Len(log[p][s])
+  /\ log' = [log EXCEPT ![p] = [s \in Streams |->
+       IF acks[p][s][p] = 0 THEN SubSeq(@[s], 1, Cardinality({k \in 1..Len(@[s]) : @[s][k].term < term[p]}))
+       ELSE SubSeq(@[s], 1, acks[p][s][p])]]
+  /\ role' = [role EXCEPT ![p] = "follower"]
+  /\ Forget(p)
+  /\ UNCHANGED <<term, voted, joined, goals, committed, writes, losses>>
+
 (* A server comes back with an empty disk. It does not know what it once voted for. *)
 Lose(n) ==
   /\ losses < MaxLosses
@@ -188,9 +205,9 @@ Join(n, p) ==
   /\ UNCHANGED <<term, log, role, ballots, missing, acks, goals, committed, writes, losses>>
 
 Next ==
-  \/ \E n \in Nodes : Stand(n) \/ Win(n) \/ Begin(n) \/ Restart(n) \/ Lose(n)
+  \/ \E n \in Nodes : Stand(n) \/ Win(n) \/ Begin(n) \/ Restart(n) \/ PowerCut(n) \/ Lose(n)
   \/ \E n, m \in Nodes : Grant(n, m) \/ Contact(n, m) \/ Join(n, m)
-  \/ \E n \in Nodes, s \in Streams : Adopt(n, s) \/ Write(n, s) \/ Confirm(n, s)
+  \/ \E n \in Nodes, s \in Streams : Adopt(n, s) \/ Write(n, s) \/ Flush(n, s) \/ Confirm(n, s)
   \/ \E n, m \in Nodes, s \in Streams : Copy(n, m, s) \/ Ack(n, m, s)
 
 Spec == Init /\ [][Next]_vars

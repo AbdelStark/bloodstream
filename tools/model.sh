@@ -13,16 +13,16 @@ if [ -z "${TLC:-}" ]; then
 fi
 bad=0
 
-check() { # name, streams, terms, writes, lost disks, text to take out of the model or nothing
+check() { # name, streams, terms, writes, lost disks, text to take out of the model or nothing, what goes in its place
   dir="$work/$1"
   mkdir "$dir"
-  python3 - "$dir" "${6:-}" <<'PY'
+  python3 - "$dir" "${6:-}" "${7:-TRUE}" <<'PY'
 import sys
-where, text = sys.argv[1:]
+where, text, other = sys.argv[1:]
 model = open("model/Cluster.tla").read()
 if text and model.count(text) != 1:
     sys.exit(f"expected the text once: {text}")
-open(f"{where}/Cluster.tla", "w").write(model.replace(text, "TRUE") if text else model)
+open(f"{where}/Cluster.tla", "w").write(model.replace(text, other) if text else model)
 PY
   sed "s/Streams = {x}/Streams = {$2}/; s/MaxTerm = 3/MaxTerm = $3/; s/MaxWrites = 1/MaxWrites = $4/; s/MaxLosses = 0/MaxLosses = $5/" model/Cluster.cfg >"$dir/Cluster.cfg"
   (cd "$dir" && java -XX:+UseParallelGC -Xmx3g -jar "$TLC" -workers auto -metadir "$dir/states" Cluster >out 2>&1) || true
@@ -41,6 +41,7 @@ check keep-own-log x 3 1 0 '\A w \in Votes(c) : Better(want, ballots[c][w].logs[
 check count-lost-disks x 3 1 1 'term[n] = term[p] /\ joined[n]
   /\ IsPrefix(log[n][s], log[p][s])'
 check join-without-majority x 3 1 1 'Majority({m \in Nodes : joined[m] /\ m # n /\ term[m] = term[p]})'
+check count-before-flush x 3 1 0 'acks[p][s][n] >= k' '(n = p \/ acks[p][s][n] >= k)'
 if [ "${1:-}" = long ]; then
   check three-elections x,y 3 1 0
   check old-terms-count x 4 1 0 'log[p][s][k].term = term[p]'
