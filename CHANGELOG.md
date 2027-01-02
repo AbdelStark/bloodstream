@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0, not released
+## 0.2.0, 2027-01-02
 
 - Clusters: three to nine servers with `--cluster` and `--node` choose their primary themselves, and replace it when it dies. A message is confirmed once a majority has it. `SIGTERM` hands over first. A member with an empty or a damaged disk copies everything and only then votes again.
 - `/readyz`, `/metrics` and `info` speak about the cluster.
