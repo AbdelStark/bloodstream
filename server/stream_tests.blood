@@ -342,3 +342,24 @@ test "damage in a finished segment is reported, not skipped" {
         assert !opened
     }
 }
+
+test "limits that would overflow are refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let s = open_new(bloodstream.StreamConfig {})?
+        let _ = put(mut s, [Out { subject: "a" }])?
+        let base = bloodstream.ConsumerConfig { filter: std.bytes.of_str(">"), lease_ms: std.u64.MAX, max_deliver: 0, max_inflight: 10 }
+        let code = try { s.create_consumer("w", base.clone(), 1)?; bloodstream.Code.Unknown } catch { Refused { code, .. } => code }
+        assert code == .BadRequest
+        // The longest lease that is allowed.
+        base.lease_ms = MAX_DELAY_MS
+        s.create_consumer("w", base, 1)?
+        s.commit()?
+        let b = std.bytes.Bytes.new()
+        assert s.pull("w", 1, 1000, NOW / 1000, mut b)?.deadline == NOW / 1000 + MAX_DELAY_MS
+        s.close()
+        // A file that was edited by hand.
+        write_config("/d/s", bloodstream.StreamConfig { dedupe_ms: std.u64.MAX }, "u")?
+        let opened = try { open_stream("/d/s", "s", .Always, NOW)?.close(); true } catch { Damaged { .. } => false, std.sys.IoError { .. } => true }
+        assert !opened
+    }
+}

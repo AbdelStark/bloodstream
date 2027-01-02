@@ -75,7 +75,10 @@ pub fn read_segment_header(b: [u8], base: u64) -> Option<(u64, u64)> {
         && std.bytes.load_u64_le(b, 8) == base
         && std.bytes.load_u32_le(b, 60) == std.hash.crc32(b[0..60])
     if !good { return .None }
-    .Some((std.bytes.load_u64_le(b, 16), std.bytes.load_u64_le(b, 24)))
+    let seq = std.bytes.load_u64_le(b, 16)
+    let time = std.bytes.load_u64_le(b, 24)
+    if seq == 0 || (base | seq | time) >= bloodstream.NUMBER_END { return .None }
+    .Some((seq, time))
 }
 
 /// Starts an index file for `s`, which ends before message `next_seq`. The newest record of each subject that the segment touches follows,
@@ -116,6 +119,7 @@ pub fn read_index(b: [u8], mut s: Segment, each: ([u8], Head) -> ()) -> Option<u
     if !same { return .None }
     let next_seq = r.u64_le() ?? 0
     let last_time = r.u64_le() ?? 0
+    if next_seq == 0 || (next_seq | last_time) >= bloodstream.NUMBER_END { return .None }
     let n = (r.u32_le() ?? 0).to_u64()
     if r.remaining() < n * 24 { return .None }
     let marks: Vec<Mark> = Vec.with_capacity(n)
@@ -128,6 +132,7 @@ pub fn read_index(b: [u8], mut s: Segment, each: ([u8], Head) -> ()) -> Option<u
         if r.skip(n.to_u64()) is .None { return .None }
         let .Some(seq) = r.u64_le() else { return .None }
         let .Some(addr) = r.u64_le() else { return .None }
+        if (seq | addr) >= bloodstream.NUMBER_END { return .None }
         each(body[at..at + n.to_u64()], Head { seq, addr })
     }
     s.marks = marks

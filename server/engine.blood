@@ -443,7 +443,7 @@ priv fn create(mut e: Engine, mut c: Conn, name: str, mut r: std.bytes.Reader, n
     if !bloodstream.is_name(name) { fail refuse(.BadRequest, "not a stream name") }
     if config.segment_bytes == 0 { config.segment_bytes = bloodstream.StreamConfig {}.segment_bytes }
     if config.segment_bytes < 65_536 || config.segment_bytes > 4_294_967_296 { fail refuse(.BadRequest, "segment size") }
-    if config.dedupe_ms > 86_400_000 || config.retain_ms > 3_153_600_000_000 { fail refuse(.BadRequest, "stream limits") }
+    if !has_sane_times(config) { fail refuse(.BadRequest, "stream limits") }
     if has_topic(e, name) { fail refuse(.Exists, "stream") }
     if e.topics.len() >= e.limits.max_streams { fail refuse(.Full, "the server keeps ${e.limits.max_streams} streams at most") }
     add_topic(mut e, create_stream("${e.dir}/streams/$name", name, config, e.sync, now.wall)?)
@@ -652,7 +652,7 @@ priv fn answer(mut t: Topic, mut conns: Vec<Conn>, now: Now) -> u64 needs { std.
             if w.want is .Pull { consumer, .. } {
                 if t.stream.consumers.get_view(consumer) is .Some(c) {
                     let ms = c.next_due.saturating_sub(now.wall / 1000)
-                    if c.next_due != std.u64.MAX { wake = std.num.min(wake, now.mono + std.num.max(ms, 1)) }
+                    if c.next_due != std.u64.MAX { wake = std.num.min(wake, now.mono.saturating_add(std.num.max(ms, 1))) }
                 }
             }
             kept.push(move w)

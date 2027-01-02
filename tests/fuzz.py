@@ -1,4 +1,5 @@
-"""Feeds a real server damaged requests, damaged answers of a primary and damaged files.
+"""Feeds a real server damaged requests, extreme numbers, damaged answers of a primary
+and damaged files.
 
     python3 tests/fuzz.py path/to/bloodstream [seconds] [seed]
 
@@ -132,6 +133,50 @@ def damaged_requests(rng, end):
     return f"{n} requests"
 
 
+def extreme_numbers(rng, end):
+    """Repeats a whole session with one field of one request set to an extreme value. All of
+    them take a few seconds."""
+    n = 0
+    with Server() as s:
+        seeds = requests(s.port)
+        reset = (3, b"\x01a")
+        cases = [
+            (i, at, size, value)
+            for i, (_, body) in enumerate(seeds)
+            for size in (4, 8)
+            for at in range(len(body) - size + 1)
+            for value in (0, 2 ** (8 * size - 1) - 1, 2 ** (8 * size - 1), 2 ** (8 * size) - 1)
+        ]
+        rng.shuffle(cases)  # A short run does not reach all of them.
+        for i, at, size, value in cases:
+            if time.monotonic() >= end:
+                break
+            session = [reset, *seeds]
+            op, body = seeds[i]
+            session[i + 1] = (op, body[:at] + value.to_bytes(size, "little") + body[at + size :])
+            # Whatever was made with that number is used once more.
+            session += [(11, b"\x01a\x01w" + struct.pack("<III", 10, 1000, 0)), (4, b"\0")]
+            with socket.create_connection(("127.0.0.1", s.port), 5) as raw:
+                raw.sendall(b"".join(struct.pack("<IIB", len(b) + 5, k, op) + b for k, (op, b) in enumerate(session)))
+                got = b""
+                try:
+                    while True:
+                        while len(got) >= 9 and len(got) >= 4 + int.from_bytes(got[:4], "little"):
+                            size_, corr = struct.unpack_from("<II", got)
+                            got = got[4 + size_ :]
+                            if corr == len(session) - 1:
+                                raise EOFError
+                        more = raw.recv(1 << 16)
+                        if not more:
+                            break
+                        got += more
+                except (EOFError, OSError):
+                    pass
+            n += 1
+            alive(s, f"{value:#x} in {size} bytes at {at} of request {i}, {seeds[i]}")
+    return f"{n} of {len(cases)} sessions"
+
+
 def damaged_answers(rng, end):
     """A man in the middle bends what the primary sends to its follower."""
     rounds = 0
@@ -227,7 +272,7 @@ def damaged_files(rng, end):
 
 
 def main():
-    print(f"seed {SEED}, {SECONDS:g} s for each of 3 parts", flush=True)
+    print(f"seed {SEED}, {SECONDS:g} s for each of 4 parts", flush=True)
     failed = []
 
     def part(f):
@@ -238,7 +283,7 @@ def main():
             print(f"FAIL  {f.__name__}: {type(e).__name__}: {str(e)[:3000]}", flush=True)
             raise
 
-    threads = [threading.Thread(target=part, args=(f,)) for f in (damaged_requests, damaged_answers, damaged_files)]
+    threads = [threading.Thread(target=part, args=(f,)) for f in (damaged_requests, extreme_numbers, damaged_answers, damaged_files)]
     [t.start() for t in threads]
     [t.join() for t in threads]
     return 1 if failed else 0

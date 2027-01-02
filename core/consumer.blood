@@ -247,6 +247,7 @@ pub fn Event.decode(b: [u8]) -> Option<Event> {
             let lease = r.u64_le()?
             let deadline = r.u64_le()?
             let cursor = r.u64_le()?
+            if lease >= NUMBER_END { return .None }
             let items: Vec<Delivered> = Vec.with_capacity(r.remaining() / 16)
             while r.remaining() >= 16 {
                 items.push(Delivered { seq: r.u64_le()?, addr: r.u64_le()? })
@@ -280,6 +281,8 @@ pub fn Consumer.encode(c: Consumer, mut out: std.bytes.Bytes) {
     }
 }
 
+priv const MAX_ATTEMPTS: u64 = 4_294_967_295
+
 /// Reads what `Consumer.encode` wrote.
 pub fn Consumer.decode(mut r: std.bytes.Reader) -> Option<Consumer> {
     let config = take_config(mut r)?
@@ -289,6 +292,7 @@ pub fn Consumer.decode(mut r: std.bytes.Reader) -> Option<Consumer> {
     c.next_due = 0
     for _i in 0..n {
         let p = Pending { seq: r.u64_le()?, addr: r.u64_le()?, lease: r.u64_le()?, deadline: r.u64_le()?, attempts: r.u64_le()? }
+        if p.lease >= NUMBER_END || p.attempts >= MAX_ATTEMPTS { return .None }
         c.pending.insert(p.seq, p)
     }
     .Some(c)
